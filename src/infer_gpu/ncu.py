@@ -49,6 +49,7 @@ COLUMNS: dict[str, list[str]] = {
     "grid": ["launch__grid_size"],
     "block": ["launch__block_size"],
     "registers": ["launch__registers_per_thread"],
+    "smem_total_b": ["launch__shared_mem_per_block"],  # dynamic + static + driver-reserved
     "smem_dynamic_b": ["launch__shared_mem_per_block_dynamic"],
     "smem_static_b": ["launch__shared_mem_per_block_static"],
     "sm_count": ["launch__sm_count"],
@@ -59,8 +60,13 @@ MEAN_COLS = ("sm_pct", "memory_pct", "dram_pct", "l2_pct", "l1_pct", "tensor_pct
              "occupancy_theoretical_pct", "warps_per_sm", "warps_per_sm_theoretical", "waves")
 LIMITS = [("limit_registers", "registers"), ("limit_shared_mem", "shared memory"), ("limit_warps", "warps"),
           ("limit_blocks", "blocks"), ("limit_barriers", "barriers")]
-# Byte-valued metrics are printed with an SI prefix that depends on the value ("byte", "Kbyte"...).
-_BYTES = {"byte": 1, "kbyte": 1e3, "mbyte": 1e6, "kibyte": 1024, "mibyte": 1024 ** 2}
+# Byte-valued metrics are printed with an SI prefix that depends on the value, and sometimes a
+# per-something suffix: "byte/block", "Kbyte/block", "Mbyte"...
+_BYTES = {"byte": 1, "kbyte": 1e3, "mbyte": 1e6, "gbyte": 1e9, "kibyte": 1024, "mibyte": 1024 ** 2}
+
+
+def _byte_scale(unit: str) -> float:
+    return _BYTES.get(unit.split("/")[0].strip().lower(), 1)
 # Verdict thresholds (% of peak).
 OCC_LOW = 25.0     # achieved occupancy below this: too few warps to hide latency
 PEAK_LOW = 40.0    # no unit above this: latency-bound
@@ -91,8 +97,20 @@ def export_raw(rep: Path) -> str:
     return p.stdout
 
 
+_THOUSANDS = re.compile(r"^-?[1-9]\d{0,2}(,\d{3})+(\.\d+)?$")
+
+
 def _float(v: str) -> float | None:
-    v = (v or "").strip().replace(",", "")
+    """Numbers as ncu prints them: "40,000" (thousands), "33.33", and, for a few metrics under a
+    French or German locale, a decimal comma ("0,50" waves per SM with ncu 2025.4)."""
+    v = (v or "").strip()
+    if "," in v:
+        if _THOUSANDS.match(v):
+            v = v.replace(",", "")
+        elif "." not in v and v.count(",") == 1:
+            v = v.replace(",", ".")
+        else:
+            v = v.replace(",", "")
     try:
         return float(v)
     except ValueError:
@@ -126,7 +144,7 @@ def parse_raw(text: str) -> list[dict[str, Any]]:
                 if n in idx and _float(r[idx[n]]) is not None:
                     d[col] = _float(r[idx[n]])
                     if col.endswith("_b"):
-                        d[col] *= _BYTES.get(units.get(n, "byte").lower(), 1)
+                        d[col] *= _byte_scale(units.get(n, "byte"))
                     break
         tens = [_float(r[i]) for h, i in idx.items() if TENSOR.match(h)]
         tens = [t for t in tens if t is not None]
@@ -148,6 +166,13 @@ def occupancy(d: dict[str, Any]) -> dict[str, Any]:
         out["limiters"] = [label for label, v in lim.items() if v == n]
         out["limits"] = lim
     th, ach, waves = d.get("occupancy_theoretical_pct"), d.get("occupancy_pct"), d.get("waves")
+    # Waves = grid / (blocks per SM x SMs). Recomputed as a check: the printed value has proved fragile
+    # (locale-dependent decimal separator); the computed one wins when they disagree.
+    if out.get("blocks_per_sm") and d.get("grid") and d.get("sm_count"):
+        calc = d["grid"] / (out["blocks_per_sm"] * d["sm_count"])
+        if waves is None or abs(waves - calc) > 0.05 * calc + 0.01:
+            out["waves"], out["waves_source"] = calc, "computed from the grid"
+            waves = calc
     if th and ach is not None and ach < 0.8 * th:
         if waves is not None and waves < 1:
             out["gap"] = "grid"  # fewer blocks than the SMs could hold: part of each SM stays empty
@@ -176,9 +201,13 @@ def occupancy_notes(d: dict[str, Any]) -> list[str]:
         shape.append(f"{d['block']:.0f} threads/block")
     if d.get("registers") is not None:
         shape.append(f"{d['registers']:.0f} registers/thread")
-    smem = (d.get("smem_dynamic_b") or 0) + (d.get("smem_static_b") or 0)
+    smem = d.get("smem_total_b")
+    if smem is None:
+        smem = (d.get("smem_dynamic_b") or 0) + (d.get("smem_static_b") or 0) or None
     if smem:
-        shape.append(f"{smem / 1024:.1f} KiB shared memory/block")
+        dyn = d.get("smem_dynamic_b")
+        shape.append(f"{smem / 1000:.1f} KB shared memory/block"
+                     + (f" ({dyn / 1000:.1f} KB dynamic)" if dyn and d.get("smem_total_b") else ""))
     if shape:
         notes.append("Launch: " + ", ".join(shape) + ".")
     if o.get("blocks_per_sm") is not None:
@@ -212,8 +241,11 @@ def occupancy_notes(d: dict[str, Any]) -> list[str]:
         notes.append(f"The grid is {waves:.2f} wave(s): some SMs get no block at all.")
     res = [x for x in o.get("limiters", []) if x not in ("warps", "blocks")]
     if th is not None and th < 50 and res:
-        notes.append(f"The theoretical occupancy itself is capped by {' and '.join(res)} per block: lowering them "
-                     "(smaller tiles, fewer registers per thread) lets more blocks share an SM.")
+        hint = {"registers": "fewer registers per thread", "shared memory": "smaller tiles in shared memory",
+                "barriers": "fewer barriers per block"}
+        notes.append(f"The theoretical occupancy itself is capped by {' and '.join(res)} per block: "
+                     f"{'reducing it' if len(res) == 1 else 'reducing them'} ("
+                     + ", ".join(hint.get(x, x) for x in res) + ") lets more blocks share an SM.")
     return notes
 
 
@@ -258,7 +290,7 @@ def summarize(launches: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(out, key=lambda r: -r["time_us"])
 
 
-CACHE_VERSION = 2  # bump when the summary gains fields: older caches are rebuilt from the report
+CACHE_VERSION = 3  # bump when the summary gains fields: older caches are rebuilt from the report
 
 
 def load_report(rep: Path) -> dict[str, Any]:

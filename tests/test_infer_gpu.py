@@ -241,10 +241,14 @@ def test_ncu_occupancy_of_mmq_decode(tmp_path, monkeypatch, capsys):
     assert mmq["occupancy_theoretical_pct"] == pytest.approx(33.33) and mmq["occupancy_pct"] == pytest.approx(16.67)
     assert mmq["blocks_per_sm"] == 2 and mmq["limiters"] == ["registers", "shared memory"]
     assert mmq["gap"] == "grid" and mmq["waves"] == 0.5
-    assert mmq["smem_dynamic_b"] == pytest.approx(43010)  # Kbyte -> bytes
+    assert mmq["smem_dynamic_b"] == pytest.approx(42048) and mmq["smem_total_b"] == pytest.approx(43072)
+    assert "waves_source" not in mmq  # "0,50" read as 0.5, consistent with 36 / (2 x 36)
     assert ncu.limiter_label(mmq) == "regs+smem / grid"
     notes = " ".join(ncu.occupancy_notes(mmq))
     assert "At most 2 block(s) per SM, limited by registers and shared memory" in notes
+    assert "43.1 KB shared memory/block (42.0 KB dynamic)" in notes
+    assert rows["mul_mat_q_stream_k_fixup"]["waves"] == pytest.approx(0.33)
+    assert rows["mul_mat_q_stream_k_fixup"]["gap"] == "grid"
     assert "needs 72 blocks (2 per SM), the grid has 36" in notes and "capped by registers and shared memory" in notes
     assert rows["flash_attn_ext_f16"]["bound"] == "memory-bound"
     assert rows["quantize_mmq_q8_1"]["bound"] == "latency-bound"  # 30 % of the warps there, still no unit busy
@@ -267,6 +271,19 @@ def test_ncu_occupancy_of_mmq_decode(tmp_path, monkeypatch, capsys):
     assert "occ th/ach" in out and "33% / 17%" in out and "regs+smem / grid" in out and "0.50" in out
     assert "occupancy-bound" in out and "balanced" not in out and "needs 72 blocks" in out
     assert json.loads(rep.with_suffix(".json").read_text())["version"] == ncu.CACHE_VERSION
+
+
+def test_ncu_number_formats_and_waves_check():
+    # ncu 2025.4 under LANG=fr_FR prints waves with a decimal comma, everything else with a dot.
+    for txt, v in [("0,50", 0.5), ("1,19", 1.19), ("40,000", 40000), ("1,234,567.5", 1234567.5),
+                   ("33.33", 33.33), ("0", 0), ("12,5", 12.5), ("n/a", None)]:
+        assert ncu._float(txt) == (None if v is None else pytest.approx(v)), txt
+    assert ncu._byte_scale("Kbyte/block") == 1e3 and ncu._byte_scale("byte/block") == 1
+    # A misread waves value is replaced by grid / (blocks per SM x SMs).
+    d = {"grid": 36, "sm_count": 36, "limit_registers": 2, "limit_shared_mem": 2, "limit_warps": 6,
+         "limit_blocks": 24, "waves": 50.0, "occupancy_theoretical_pct": 33.3, "occupancy_pct": 16.7}
+    o = ncu.occupancy(d)
+    assert o["waves"] == pytest.approx(0.5) and o["waves_source"] == "computed from the grid" and o["gap"] == "grid"
 
 
 def test_intermediate_materialisation_rule():

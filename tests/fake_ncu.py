@@ -15,7 +15,8 @@ RAW = """==PROF== Connected to process
 
 
 # Decode at 16 users on an RTX 4070 Laptop (Bonsai-8B, llama.cpp MMQ), with the Occupancy and
-# LaunchStats sections: figures of the 15/11/2026 session. Shared memory in Kbyte, as ncu prints it.
+# LaunchStats sections: figures of the 15/11/2026 session, formatted as ncu 2025.4.1 prints them
+# under LANG=fr_FR.UTF-8 (units "Kbyte/block", waves with a decimal comma).
 _MMQ_COLS = [
     ("gpu__time_duration.sum", "usecond"),
     ("sm__throughput.avg.pct_of_peak_sustained_elapsed", "%"),
@@ -31,18 +32,19 @@ _MMQ_COLS = [
     ("launch__occupancy_limit_warps", "block"),
     ("launch__occupancy_limit_blocks", "block"),
     ("launch__grid_size", ""), ("launch__block_size", ""), ("launch__registers_per_thread", "register/thread"),
-    ("launch__shared_mem_per_block_dynamic", "Kbyte"), ("launch__shared_mem_per_block_static", "byte"),
+    ("launch__shared_mem_per_block", "Kbyte/block"),
+    ("launch__shared_mem_per_block_dynamic", "Kbyte/block"), ("launch__shared_mem_per_block_static", "byte/block"),
     ("launch__sm_count", "SM"), ("launch__waves_per_multiprocessor", ""),
 ]
 _MMQ_ROWS = [
     ("mul_mat_q<(ggml_type)41, 16, false>",
-     [690, 48, 53, 27, 4, 16.67, 33.33, 8, 16, 2, 2, 6, 24, 36, 256, 96, 43.01, 0, 36, 0.5]),
+     [690, 48, 53, 27, 4, 16.67, 33.33, 8, 16, 2, 2, 6, 24, 36, 256, 96, "43.072000", "42.048000", "0", 36, "0,50"]),
     ("flash_attn_ext_f16<128, 128, 4, 16, false>",
-     [170, 8, 86, 86, 2, 8, 33.33, 3.8, 16, 4, 6, 12, 24, 64, 128, 128, 12.3, 0, 36, 0.44]),
+     [170, 8, 86, 86, 2, 8.3, 8.3, 4, 4, 2, 1, 12, 24, 36, 128, 190, "58.368000", "57.344000", "0", 36, "1"]),
     ("mul_mat_q_stream_k_fixup<(ggml_type)41, 16>",
-     [70, 9, 28, 28, 0, 23, 100, 11, 48, 10, 24, 6, 24, 36, 256, 40, 0, 512, 36, 0.17]),
+     [70, 9, 28, 28, 0, 23.4, 100, 11.2, 48, 12, 28, 12, 24, 144, 128, 39, "1.088000", "0.000000", "64", 36, "0,33"]),
     ("quantize_mmq_q8_1<(mmq_q8_1_ds_layout)1>",
-     [50, 10, 32, 32, 0, 30, 100, 14.4, 48, 16, 24, 12, 24, 512, 128, 28, 0, 0, 36, 1.19]),
+     [50, 10, 32, 32, 0, 30, 100, 14.4, 48, 16, 28, 12, 24, 512, 128, 28, "1.024000", "0.000000", "0", 36, "1,19"]),
 ]
 
 
