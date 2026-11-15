@@ -284,6 +284,16 @@ def test_ncu_number_formats_and_waves_check():
          "limit_blocks": 24, "waves": 50.0, "occupancy_theoretical_pct": 33.3, "occupancy_pct": 16.7}
     o = ncu.occupancy(d)
     assert o["waves"] == pytest.approx(0.5) and o["waves_source"] == "computed from the grid" and o["gap"] == "grid"
+    # A kernel launched with a different grid each time (quantize_mmq_q8_1): checked launch by launch,
+    # the mean of correct values is kept, not replaced by the first launch's grid.
+    base = {"name": "quantize_mmq_q8_1", "sm_count": 36, "limit_warps": 12, "limit_registers": 16,
+            "occupancy_pct": 30, "occupancy_theoretical_pct": 100, "sm_pct": 10, "memory_pct": 32}
+    launches = [dict(base, grid=108, waves=0.25, duration_us=10), dict(base, grid=216, waves=0.5, duration_us=10)]
+    row = ncu.summarize(launches)[0]
+    assert row["waves"] == pytest.approx(0.375) and "waves_source" not in row and row["grid_range"] == [108, 216]
+    assert "108 to 216 blocks depending on the launch" in " ".join(ncu.occupancy_notes(row))
+    bad = [dict(launches[0], waves=25.0), launches[1]]
+    assert ncu.summarize(bad)[0]["waves"] == pytest.approx(0.375)
 
 
 def test_intermediate_materialisation_rule():

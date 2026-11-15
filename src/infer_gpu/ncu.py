@@ -156,6 +156,17 @@ def parse_raw(text: str) -> list[dict[str, Any]]:
     return out
 
 
+def _waves_from_grid(d: dict[str, Any], blocks_per_sm: float | None = None) -> float | None:
+    """Waves = grid / (blocks per SM x SMs). Recomputed as a check: the printed value has proved
+    fragile (locale-dependent decimal separator); the computed one wins when they disagree."""
+    if blocks_per_sm is None:
+        lim = [d[c] for c, _ in LIMITS if d.get(c) is not None]
+        blocks_per_sm = min(lim) if lim else None
+    if blocks_per_sm and d.get("grid") and d.get("sm_count"):
+        return d["grid"] / (blocks_per_sm * d["sm_count"])
+    return None
+
+
 def occupancy(d: dict[str, Any]) -> dict[str, Any]:
     """Blocks per SM, the resource(s) that set that number, and why achieved < theoretical."""
     lim = {label: d[col] for col, label in LIMITS if d.get(col) is not None}
@@ -166,11 +177,10 @@ def occupancy(d: dict[str, Any]) -> dict[str, Any]:
         out["limiters"] = [label for label, v in lim.items() if v == n]
         out["limits"] = lim
     th, ach, waves = d.get("occupancy_theoretical_pct"), d.get("occupancy_pct"), d.get("waves")
-    # Waves = grid / (blocks per SM x SMs). Recomputed as a check: the printed value has proved fragile
-    # (locale-dependent decimal separator); the computed one wins when they disagree.
-    if out.get("blocks_per_sm") and d.get("grid") and d.get("sm_count"):
-        calc = d["grid"] / (out["blocks_per_sm"] * d["sm_count"])
-        if waves is None or abs(waves - calc) > 0.05 * calc + 0.01:
+    # Already checked launch by launch when the row comes from summarize() (grids vary between launches).
+    if not d.get("waves_checked"):
+        calc = _waves_from_grid(d, out.get("blocks_per_sm"))
+        if calc is not None and (waves is None or abs(waves - calc) > 0.05 * calc + 0.01):
             out["waves"], out["waves_source"] = calc, "computed from the grid"
             waves = calc
     if th and ach is not None and ach < 0.8 * th:
@@ -195,7 +205,11 @@ def occupancy_notes(d: dict[str, Any]) -> list[str]:
     o = occupancy(d)
     notes: list[str] = []
     shape = []
-    if d.get("grid") is not None:
+    if d.get("grid_range"):
+        lo, hi = d["grid_range"]
+        shape.append(f"{lo:.0f} to {hi:.0f} blocks depending on the launch"
+                     + (f" on {d['sm_count']:.0f} SMs" if d.get("sm_count") else ""))
+    elif d.get("grid") is not None:
         shape.append(f"{d['grid']:.0f} blocks" + (f" on {d['sm_count']:.0f} SMs" if d.get("sm_count") else ""))
     if d.get("block") is not None:
         shape.append(f"{d['block']:.0f} threads/block")
@@ -227,11 +241,12 @@ def occupancy_notes(d: dict[str, Any]) -> list[str]:
     waves = d.get("waves")
     if o.get("gap") == "grid":
         need = ""
-        if o.get("blocks_per_sm") and d.get("sm_count"):
+        if o.get("blocks_per_sm") and d.get("sm_count") and not d.get("grid_range"):
             need = (f" Reaching the theoretical occupancy needs {o['blocks_per_sm'] * d['sm_count']:.0f} blocks "
                     f"({o['blocks_per_sm']:.0f} per SM)" + (f", the grid has {d['grid']:.0f}" if d.get("grid") else "")
                     + ".")
-        notes.append(f"The grid is only {waves:.2f} wave(s): SMs get fewer blocks than they could hold, so the "
+        notes.append(f"The grid is only {waves:.2f} wave(s)" + (" on average" if d.get("grid_range") else "")
+                     + ": SMs get fewer blocks than they could hold, so the "
                      "achieved occupancy stays below the theoretical one." + need)
     elif o.get("gap") == "tail":
         notes.append("Achieved occupancy well below theoretical"
@@ -268,7 +283,12 @@ def bound(d: dict[str, Any]) -> str:
 def summarize(launches: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Launches grouped by kernel name: time-weighted means of each unit's utilisation."""
     groups: dict[str, list[dict]] = {}
+    fixed: dict[str, int] = {}
     for d in launches:
+        calc = _waves_from_grid(d)
+        if calc is not None and (d.get("waves") is None or abs(d["waves"] - calc) > 0.05 * calc + 0.01):
+            d = dict(d, waves=calc)
+            fixed[d["name"]] = fixed.get(d["name"], 0) + 1
         groups.setdefault(d["name"], []).append(d)
     total = sum(d.get("duration_us") or 0 for d in launches) or 1.0
     out = []
@@ -284,13 +304,19 @@ def summarize(launches: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for col in COLUMNS:
             if col not in MEAN_COLS and col != "duration_us" and ds[0].get(col) is not None:
                 row[col] = ds[0][col]
+        row["waves_checked"] = True
+        if fixed.get(name):
+            row["waves_source"] = "computed from the grid"
+        if len({d.get("grid") for d in ds}) > 1:
+            row["grid_range"] = [min(d["grid"] for d in ds if d.get("grid") is not None),
+                                 max(d["grid"] for d in ds if d.get("grid") is not None)]
         row.update(occupancy(row))
         row["bound"] = bound(row)
         out.append(row)
     return sorted(out, key=lambda r: -r["time_us"])
 
 
-CACHE_VERSION = 3  # bump when the summary gains fields: older caches are rebuilt from the report
+CACHE_VERSION = 4  # bump when the summary gains fields: older caches are rebuilt from the report
 
 
 def load_report(rep: Path) -> dict[str, Any]:
