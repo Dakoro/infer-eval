@@ -61,6 +61,16 @@ def analyze_campaign(root: Path, peak_bw_gbs: float | None = None, peak_tflops: 
                 row["hw_sm_idle_share"] = hw["sm_idle_share"]
             if hw.get("duration_s"):
                 row["hw_capture_s"] = hw["duration_s"]
+        remote = {}
+        for tag, info in hwmetrics.remote_captures(d).items():
+            rs = hwmetrics.summarize_capture(d, info, log, tag=tag)
+            remote[tag] = {"std": rs.get("std") or {}, "sm_idle_share": rs.get("sm_idle_share"),
+                           "duration_s": rs.get("duration_s"), "error": rs.get("error"),
+                           "start_s": info.get("start_s"), "overlaps_window": info.get("overlaps_window")}
+            for k, v in (rs.get("std") or {}).items():
+                row[f"hwr.{tag}.{k}"] = v  # flat copy, for the CSV files
+        if remote:
+            row["hw_remote"] = remote
         (d / "gpu_analysis.json").write_text(json.dumps(a, indent=2, default=str), encoding="utf-8")
         if with_plots and s.get("repeat") == 1:
             name = "_".join(str(s.get(k)) for k in KEY).replace("/", "-")
@@ -116,6 +126,9 @@ def aggregate(runs: list[dict]) -> list[dict]:
         if hw_std:
             agg["findings"] += hwmetrics.findings(
                 {"std": hw_std, "sm_idle_share": hw_std.get("sm_idle_share")}, agg.get("kind"))
+        for tag, rem in (agg.get("hw_remote") or {}).items():
+            if rem.get("std"):
+                agg["findings"] += [f"[{tag}] {x}" for x in hwmetrics.findings(rem, agg.get("kind"))]
         agg["kernels"] = next((r["kernels"] for r in rs if r.get("kernels")), None)
         out.append(agg)
     return out
@@ -127,7 +140,7 @@ def _write_csv(path: Path, rows: list[dict]) -> None:
     fields: list[str] = []
     for r in rows:
         for k in r:
-            if k not in fields and k not in ("kernels",):
+            if k not in fields and k not in ("kernels", "hw_remote"):
                 fields.append(k)
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
@@ -234,24 +247,35 @@ def build(root: Path, peak_bw_gbs: float | None = None, peak_tflops: float | Non
         hw_rows = [r for r in rows if any(k.startswith("hw_") for k in r)]
         if hw_rows:
             cap = hw_rows[0].get("hw_capture_s")
+            multi = any(r.get("hw_remote") for r in hw_rows)
             md += ["**Hardware units** (Nsight Systems GPU Metrics: % of each unit's peak"
-                   + (f", over {cap:.0f} s" if cap else "") + " inside the measurement window)", ""]
-            md.append(_table(
-                ["Level", "SM active", "SM issue", "Tensor active", "DRAM read", "DRAM write", "Warps in flight",
-                 "SMs idle", "PCIe RX / TX"],
-                [[r["level"], _n(r.get("hw_sm_active"), "{:.0f} %"), _n(r.get("hw_sm_issue"), "{:.0f} %"),
-                  _n(r.get("hw_tensor_active"), "{:.0f} %"), _n(r.get("hw_dram_read"), "{:.0f} %"),
-                  _n(r.get("hw_dram_write"), "{:.0f} %"), _n(r.get("hw_warps_in_flight"), "{:.0f} %"),
-                  _pct(r.get("hw_sm_idle_share")),
-                  f"{_n(r.get('hw_pcie_rx'), '{:.0f}')} / {_n(r.get('hw_pcie_tx'), '{:.0f}')}"] for r in hw_rows]))
-            md.append("")
+                   + (f", over {cap:.0f} s" if cap else "") + " inside the measurement window"
+                   + ("; one line per node" if multi else "") + ")", ""]
+
+            def hw_line(level, host, std, idle):
+                return ([level] + ([host] if multi else []) +
+                        [_n(std.get("sm_active"), "{:.0f} %"), _n(std.get("sm_issue"), "{:.0f} %"),
+                         _n(std.get("tensor_active"), "{:.0f} %"), _n(std.get("dram_read"), "{:.0f} %"),
+                         _n(std.get("dram_write"), "{:.0f} %"), _n(std.get("warps_in_flight"), "{:.0f} %"),
+                         _pct(idle), f"{_n(std.get('pcie_rx'), '{:.0f}')} / {_n(std.get('pcie_tx'), '{:.0f}')}"])
+            lines = []
             for r in hw_rows:
-                if r.get("hw_error"):
-                    md += [f"> GPU metrics `{r['level']}`: {r['hw_error']}", ""]
-        else:
-            for r in rows:
-                if r.get("hw_error"):
-                    md += [f"> GPU metrics `{r['level']}`: {r['hw_error']}", ""]
+                local = {k[3:]: v for k, v in r.items() if k.startswith("hw_") and isinstance(v, (int, float))}
+                if local:
+                    lines.append(hw_line(r["level"], "local", local, r.get("hw_sm_idle_share")))
+                for tag, rem in (r.get("hw_remote") or {}).items():
+                    lines.append(hw_line(r["level"], tag, rem.get("std") or {}, rem.get("sm_idle_share")))
+            md.append(_table(
+                ["Level"] + (["Host"] if multi else []) +
+                ["SM active", "SM issue", "Tensor active", "DRAM read", "DRAM write", "Warps in flight",
+                 "SMs idle", "PCIe RX / TX"], lines))
+            md.append("")
+        for r in rows:
+            if r.get("hw_error"):
+                md += [f"> GPU metrics `{r['level']}`: {r['hw_error']}", ""]
+            for tag, rem in (r.get("hw_remote") or {}).items():
+                if rem.get("error"):
+                    md += [f"> GPU metrics `{r['level']}` on {tag}: {rem['error']}", ""]
         notes = [(r["level"], f) for r in rows for f in r["findings"]]
         trend = trend_findings(rows) if kind in ("decode", "closed", "open") else []
         if notes or trend:
@@ -281,22 +305,39 @@ def build(root: Path, peak_bw_gbs: float | None = None, peak_tflops: float | Non
 def ncu_section(reps: list[Path], log=print) -> list[str]:
     md = ["## Hardware units per kernel (Nsight Compute)", "",
           "Each kernel replayed under Nsight Compute: % of each unit's peak, time-weighted over the profiled "
-          "launches. *latency-bound*: no unit above 40 % (too little parallelism, e.g. decode at batch 1). "
-          "Durations are those of the replayed kernels, not of the served load.", ""]
+          "launches. Verdicts: *occupancy-bound*, no unit above 60 % and fewer than 25 % of the warp slots "
+          "used (too few warps to hide latency; the occupancy columns say why); *latency-bound*, no unit above "
+          "40 % although warps are there; *memory-* / *compute-bound*, one side clearly ahead. Occupancy: "
+          "theoretical (what registers, shared memory and block size allow) / achieved. *Blocks/SM*: the "
+          "smallest of the per-resource limits; *grid* when the grid has fewer blocks than the SMs could hold "
+          "(waves < 1). Durations are those of the replayed kernels, not of the served load.", ""]
     for rep in reps:
         r = ncu.load_report(rep)
         md += [f"### {rep.stem}", ""]
         if r.get("error"):
             md += [f"> {r['error']}", ""]
             continue
+        if r.get("note"):
+            md += [f"> {r['note']}", ""]
         md.append(_table(
-            ["Kernel", "Category", "Time share", "Launches", "SM", "Memory", "DRAM", "L2", "Tensor", "Occupancy",
-             "Verdict"],
+            ["Kernel", "Category", "Time share", "Launches", "SM", "Memory", "DRAM", "L2", "Tensor",
+             "Occupancy (th. / ach.)", "Blocks/SM", "Limited by", "Waves", "Verdict"],
             [[f"`{k['name'][:70]}`", k["category"], _pct(k["share"]), str(k["launches"]),
               _n(k.get("sm_pct"), "{:.0f} %"), _n(k.get("memory_pct"), "{:.0f} %"), _n(k.get("dram_pct"), "{:.0f} %"),
               _n(k.get("l2_pct"), "{:.0f} %"), _n(k.get("tensor_pct"), "{:.0f} %"),
-              _n(k.get("occupancy_pct"), "{:.0f} %"), k["bound"]] for k in r["kernels"][:12]]))
+              f"{_n(k.get('occupancy_theoretical_pct'), '{:.0f} %')} / {_n(k.get('occupancy_pct'), '{:.0f} %')}",
+              _n(k.get("blocks_per_sm"), "{:.0f}"), ncu.limiter_label(k), _n(k.get("waves"), "{:.2f}"),
+              k["bound"]] for k in r["kernels"][:12]]))
         md.append("")
+        for k in r["kernels"][:12]:
+            if k["share"] < 0.05 and k["bound"] != "occupancy-bound":
+                continue
+            notes = ncu.occupancy_notes(k)
+            if notes:
+                md += [f"<details><summary>Occupancy — <code>{k['name'][:80]}</code> "
+                       f"({_pct(k['share'])}, {k['bound']})</summary>", ""]
+                md += [f"- {n}" for n in notes]
+                md += ["", "</details>", ""]
     return md
 
 

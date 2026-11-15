@@ -80,6 +80,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--gpus", default="all", help="nsys GPU ids (see nsys profile --gpu-metrics-devices=help)")
     p.add_argument("--hz", type=int, default=10000)
     p.add_argument("--set", dest="metric_set", help="metric set alias (nsys profile --gpu-metrics-set=help)")
+    p.add_argument("--start-at", type=float, help="wait until this Unix time before sampling (remote captures)")
+    p.add_argument("--summary", help="also write the summary as JSON here (remote captures)")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("metrics", help="summarise the GPU Metrics of an .nsys-rep (or its .sqlite export)")
@@ -94,9 +96,12 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--skip", type=int, default=0, help="matching launches to skip first (warmup, prefill...)")
     q.add_argument("--count", type=int, default=30, help="matching launches to profile")
     q.add_argument("command", nargs=argparse.REMAINDER)
-    q = nsub.add_parser("show", help="table of an .ncu-rep")
+    q = nsub.add_parser("show", help="table of an .ncu-rep, with an occupancy reading of the heavy kernels")
     q.add_argument("rep")
     q.add_argument("--json", action="store_true")
+    q.add_argument("--min-share", type=float, default=0.05,
+                   help="explain the occupancy of kernels above this share of the time (default 0.05)")
+    q.add_argument("--top", type=int, default=6, help="at most this many kernels explained")
 
     a = ap.parse_args(argv)
 
@@ -170,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd in ("counters", "metrics"):
         import shutil
         import subprocess
+        import time
         from . import hwmetrics
         if a.cmd == "counters":
             if shutil.which("nsys") is None:
@@ -182,6 +188,9 @@ def main(argv: list[str] | None = None) -> int:
                      f"--output={out}", "--force-overwrite=true", "sleep", f"{a.duration + 2:g}"]
             rep = out.with_name(out.name + ".nsys-rep")
             t_before = rep.stat().st_mtime if rep.exists() else None
+            if a.start_at:
+                time.sleep(max(0.0, a.start_at - time.time()))
+            invoked_unix = time.time()
             pr = subprocess.run(argv_, capture_output=True, text=True)
             # nsys ends the `sleep` when --duration elapses and returns its non-zero exit code:
             # a fresh report, not the exit code, says whether the capture worked.
@@ -197,6 +206,17 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeError as e:
             print(e)
             return 1
+        if a.cmd == "counters":
+            res["invoked_unix"] = invoked_unix
+            # Collection starts after nsys has set up (about a second): keep the stored start if it is
+            # plausible, else fall back on the invocation time.
+            if not res.get("start_unix") or abs(res["start_unix"] - invoked_unix) > 60:
+                res["start_unix"], res["start_source"] = invoked_unix, "invocation time"
+            else:
+                res["start_source"] = "nsys session start"
+            if a.summary:
+                Path(a.summary).parent.mkdir(parents=True, exist_ok=True)
+                Path(a.summary).write_text(json.dumps(res, indent=2), encoding="utf-8")
         if a.json:
             print(json.dumps({k: v for k, v in res.items() if k != "timeline"}, indent=2))
             return 0
@@ -244,13 +264,26 @@ def main(argv: list[str] | None = None) -> int:
         if res.get("error"):
             print(res["error"])
             return 1
-        print(f"{'share':>6} {'SM':>5} {'mem':>5} {'DRAM':>5} {'tensor':>6} {'occ':>5}  verdict         kernel")
+        if res.get("note"):
+            print(f"note: {res['note']}")
+        print(f"{'share':>6} {'SM':>5} {'mem':>5} {'DRAM':>5} {'tensor':>6} {'occ th/ach':>11} {'blk/SM':>6} "
+              f"{'limited by':<17} {'waves':>6}  {'verdict':<16} kernel")
         for k in res["kernels"]:
-            def g(c):
+            def g(c, fmt="{:.0f}%"):
                 v = k.get(c)
-                return "  –" if v is None else f"{v:.0f}%"
+                return "–" if v is None else fmt.format(v)
+            occ = f"{g('occupancy_theoretical_pct')} / {g('occupancy_pct')}"
             print(f"{k['share']:6.0%} {g('sm_pct'):>5} {g('memory_pct'):>5} {g('dram_pct'):>5} {g('tensor_pct'):>6} "
-                  f"{g('occupancy_pct'):>5}  {k['bound']:<15} {k['name'][:70]}")
+                  f"{occ:>11} {g('blocks_per_sm', '{:.0f}'):>6} {ncu.limiter_label(k):<17} "
+                  f"{g('waves', '{:.2f}'):>6}  {k['bound']:<16} {k['name'][:60]}")
+        min_share, top = getattr(a, "min_share", 0.05), getattr(a, "top", 6)
+        detail = [k for k in res["kernels"] if k["share"] >= min_share or k["bound"] == "occupancy-bound"]
+        for k in detail[:top]:
+            notes = ncu.occupancy_notes(k)
+            if notes:
+                print(f"\n{k['name'][:110]}  ({k['share']:.0%} of the time, {k['bound']})")
+                for n in notes:
+                    print(f"  - {n}")
         return 0
 
     if a.cmd == "kernels":

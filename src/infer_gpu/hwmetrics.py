@@ -126,6 +126,12 @@ def summarize_sqlite(db: Path, bin_ms: float = 50.0) -> dict[str, Any]:
             "samples": max(r[3] for r in rows), "metrics": {},
         }
         out["hz"] = out["samples"] / out["duration_s"] if out["duration_s"] > 0 else None
+        # Wall-clock time of the first sample: timestamps count from the session start, whose
+        # UTC time nsys stores. Used to place captures taken on other nodes on the local clock.
+        if "TARGET_INFO_SESSION_START_TIME" in tables:
+            r0 = con.execute("SELECT utcEpochNs FROM TARGET_INFO_SESSION_START_TIME LIMIT 1").fetchone()
+            if r0 and r0[0]:
+                out["start_unix"] = (r0[0] + t_min) / 1e9
         for name in names:
             vals = [per_gpu[g][name] for g in gpus if name in per_gpu[g]]
             out["metrics"][name] = sum(vals) / len(vals)
@@ -168,9 +174,17 @@ def summarize_sqlite(db: Path, bin_ms: float = 50.0) -> dict[str, Any]:
         con.close()
 
 
-def summarize_capture(d: Path, info: dict, log=print) -> dict[str, Any]:
-    """Summary of one level's capture, cached in gpu_metrics_summary.json."""
-    cache = d / "gpu_metrics_summary.json"
+def remote_captures(d: Path) -> dict[str, dict]:
+    """`gpu_metrics.<host>.json` files: GPU Metrics captured on other nodes for this run."""
+    out = {}
+    for p in sorted(d.glob("gpu_metrics.*.json")):
+        out[p.name[len("gpu_metrics."):-len(".json")]] = json.loads(p.read_text(encoding="utf-8"))
+    return out
+
+
+def summarize_capture(d: Path, info: dict, log=print, tag: str | None = None) -> dict[str, Any]:
+    """Summary of one level's capture, cached in gpu_metrics_summary.json (.<host>.json for a remote node)."""
+    cache = d / (f"gpu_metrics_summary.{tag}.json" if tag else "gpu_metrics_summary.json")
     if cache.exists():
         return json.loads(cache.read_text(encoding="utf-8"))
     rep = d / info.get("file", "gpu_metrics.nsys-rep")
@@ -189,8 +203,20 @@ def summarize_capture(d: Path, info: dict, log=print) -> dict[str, Any]:
         s = {"error": str(e)}
     s["capture_start_s"] = info.get("start_s")
     s["overlaps_window"] = info.get("overlaps_window")
+    if info.get("error") and not s.get("error"):
+        s["error"] = info["error"]
     cache.write_text(json.dumps(s, indent=2), encoding="utf-8")
     return s
+
+
+# Intermediate materialisation: DRAM written about as much as read (and enough traffic to matter).
+MATERIALISE_READ_MIN = 15.0   # % of peak read bandwidth
+MATERIALISE_RATIO = 0.5       # write / read at or above this
+
+
+def materialised(std: dict[str, float]) -> bool:
+    rd, wr = std.get("dram_read"), std.get("dram_write")
+    return rd is not None and wr is not None and rd >= MATERIALISE_READ_MIN and wr >= MATERIALISE_RATIO * rd
 
 
 def findings(s: dict[str, Any], kind: str | None) -> list[str]:
@@ -209,10 +235,22 @@ def findings(s: dict[str, Any], kind: str | None) -> list[str]:
     if idle is not None and idle > 0.2:
         f.append(f"SMs idle in {idle:.0%} of the 10 kHz samples: the GPU waits for work between kernels "
                  "(launch overhead, CPU scheduling, synchronisations).")
+    mat = materialised(std)
+    if mat:
+        rd, wr = std["dram_read"], std["dram_write"]
+        f.append(f"Intermediate materialisation: DRAM write ({wr:.0f}%) close to read ({rd:.0f}%). Data is written "
+                 "then read back instead of the weights being streamed once per step: typically weights "
+                 "dequantised into a temporary buffer before a GEMM (decompress-then-GEMM path, e.g. cuBLAS forced "
+                 "on a quantised model), or large intermediate activations or KV copies"
+                 + (" (at prefill, part of it is the activations of the long batch)" if kind == "prefill" else "")
+                 + ". Fused kernels that read the compact format directly (MMQ, Marlin...) avoid this traffic.")
     if dram is not None and tens is not None:
         if dram >= 50 and tens < 20:
-            f.append(f"Memory-bound (hardware counters): DRAM traffic at {dram:.0f}% of peak while tensor "
-                     f"pipes are active {tens:.0f}% of the time. Typical of decode: weights streamed once per step.")
+            rw = (f" (read {std['dram_read']:.0f}%, write {std['dram_write']:.0f}%)"
+                  if std.get("dram_read") is not None and std.get("dram_write") is not None else "")
+            f.append(f"Memory-bound (hardware counters): DRAM traffic at {dram:.0f}% of peak{rw} while tensor "
+                     f"pipes are active {tens:.0f}% of the time."
+                     + ("" if mat else " Typical of decode: weights streamed once per step."))
         elif tens >= 40:
             f.append(f"Compute-bound (hardware counters): tensor pipes active {tens:.0f}%, DRAM at {dram:.0f}%. "
                      "Typical of prefill and large batches.")

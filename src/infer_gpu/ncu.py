@@ -34,11 +34,37 @@ COLUMNS: dict[str, list[str]] = {
     "l2_pct": ["lts__throughput.avg.pct_of_peak_sustained_elapsed"],
     "l1_pct": ["l1tex__throughput.avg.pct_of_peak_sustained_active",
                "l1tex__throughput.avg.pct_of_peak_sustained_elapsed"],
+    # Occupancy section: achieved (measured) and theoretical (what the launch resources allow).
     "occupancy_pct": ["sm__warps_active.avg.pct_of_peak_sustained_active"],
+    "occupancy_theoretical_pct": ["sm__maximum_warps_per_active_cycle_pct"],
+    "warps_per_sm": ["sm__warps_active.avg.per_cycle_active"],
+    "warps_per_sm_theoretical": ["sm__maximum_warps_avg_per_active_cycle"],
+    # Blocks per SM each resource would allow; the smallest one sets the theoretical occupancy.
+    "limit_registers": ["launch__occupancy_limit_registers"],
+    "limit_shared_mem": ["launch__occupancy_limit_shared_mem"],
+    "limit_warps": ["launch__occupancy_limit_warps"],
+    "limit_blocks": ["launch__occupancy_limit_blocks"],
+    "limit_barriers": ["launch__occupancy_limit_barriers"],
+    # Launch statistics.
     "grid": ["launch__grid_size"],
     "block": ["launch__block_size"],
     "registers": ["launch__registers_per_thread"],
+    "smem_dynamic_b": ["launch__shared_mem_per_block_dynamic"],
+    "smem_static_b": ["launch__shared_mem_per_block_static"],
+    "sm_count": ["launch__sm_count"],
+    "waves": ["launch__waves_per_multiprocessor"],
 }
+# Columns averaged over the launches of a kernel (time-weighted); the others are taken from its first launch.
+MEAN_COLS = ("sm_pct", "memory_pct", "dram_pct", "l2_pct", "l1_pct", "tensor_pct", "occupancy_pct",
+             "occupancy_theoretical_pct", "warps_per_sm", "warps_per_sm_theoretical", "waves")
+LIMITS = [("limit_registers", "registers"), ("limit_shared_mem", "shared memory"), ("limit_warps", "warps"),
+          ("limit_blocks", "blocks"), ("limit_barriers", "barriers")]
+# Byte-valued metrics are printed with an SI prefix that depends on the value ("byte", "Kbyte"...).
+_BYTES = {"byte": 1, "kbyte": 1e3, "mbyte": 1e6, "kibyte": 1024, "mibyte": 1024 ** 2}
+# Verdict thresholds (% of peak).
+OCC_LOW = 25.0     # achieved occupancy below this: too few warps to hide latency
+PEAK_LOW = 40.0    # no unit above this: latency-bound
+PEAK_MID = 60.0    # below this with a low occupancy: occupancy-bound
 # Tensor pipes: the name depends on the chip (hmma on Ampere/Ada, other pipes on Hopper and
 # Blackwell). Every matching column is read and the busiest pipe is kept.
 TENSOR = re.compile(r"^sm__(pipe_tensor\w*_cycles_active|inst_executed_pipe_tensor\w*)\.avg\.pct_of_peak_sustained_active$")
@@ -83,11 +109,11 @@ def parse_raw(text: str) -> list[dict[str, Any]]:
     idx = {h: i for i, h in enumerate(header)}
     name_col = idx.get("Kernel Name", idx.get("Function Name"))
     id_col = idx.get("ID")
-    unit = ""
-    if len(rows) > 1 and "gpu__time_duration.sum" in idx and id_col is not None and _float(rows[1][id_col]) is None:
-        unit = rows[1][idx["gpu__time_duration.sum"]].strip()
+    units: dict[str, str] = {}
+    if len(rows) > 1 and id_col is not None and _float(rows[1][id_col]) is None:
+        units = {h: rows[1][i].strip() for h, i in idx.items() if i < len(rows[1])}
     # gpu__time_duration is reported in ns unless ncu was asked to convert units.
-    scale = {"us": 1, "usecond": 1, "ms": 1e3, "msecond": 1e3}.get(unit, 1e-3)
+    scale = {"us": 1, "usecond": 1, "ms": 1e3, "msecond": 1e3}.get(units.get("gpu__time_duration.sum", ""), 1e-3)
     out = []
     for r in rows[1:]:
         if len(r) != len(header):
@@ -99,6 +125,8 @@ def parse_raw(text: str) -> list[dict[str, Any]]:
             for n in names:
                 if n in idx and _float(r[idx[n]]) is not None:
                     d[col] = _float(r[idx[n]])
+                    if col.endswith("_b"):
+                        d[col] *= _BYTES.get(units.get(n, "byte").lower(), 1)
                     break
         tens = [_float(r[i]) for h, i in idx.items() if TENSOR.match(h)]
         tens = [t for t in tens if t is not None]
@@ -110,12 +138,94 @@ def parse_raw(text: str) -> list[dict[str, Any]]:
     return out
 
 
+def occupancy(d: dict[str, Any]) -> dict[str, Any]:
+    """Blocks per SM, the resource(s) that set that number, and why achieved < theoretical."""
+    lim = {label: d[col] for col, label in LIMITS if d.get(col) is not None}
+    out: dict[str, Any] = {}
+    if lim:
+        n = min(lim.values())
+        out["blocks_per_sm"] = n
+        out["limiters"] = [label for label, v in lim.items() if v == n]
+        out["limits"] = lim
+    th, ach, waves = d.get("occupancy_theoretical_pct"), d.get("occupancy_pct"), d.get("waves")
+    if th and ach is not None and ach < 0.8 * th:
+        if waves is not None and waves < 1:
+            out["gap"] = "grid"  # fewer blocks than the SMs could hold: part of each SM stays empty
+        else:
+            out["gap"] = "tail"  # last partial wave, uneven block durations, or blocks waiting on each other
+    return out
+
+
+def limiter_label(d: dict[str, Any]) -> str:
+    """Short form for tables: "registers+shared memory", or "grid" when the grid, not resources, limits."""
+    o = occupancy(d)
+    if not o.get("limiters"):
+        return "–"
+    lab = "+".join(o["limiters"]).replace("shared memory", "smem").replace("registers", "regs")
+    return lab + (" / grid" if o.get("gap") == "grid" else "")
+
+
+def occupancy_notes(d: dict[str, Any]) -> list[str]:
+    """Plain-language reading of the Occupancy and LaunchStats sections of one kernel."""
+    o = occupancy(d)
+    notes: list[str] = []
+    shape = []
+    if d.get("grid") is not None:
+        shape.append(f"{d['grid']:.0f} blocks" + (f" on {d['sm_count']:.0f} SMs" if d.get("sm_count") else ""))
+    if d.get("block") is not None:
+        shape.append(f"{d['block']:.0f} threads/block")
+    if d.get("registers") is not None:
+        shape.append(f"{d['registers']:.0f} registers/thread")
+    smem = (d.get("smem_dynamic_b") or 0) + (d.get("smem_static_b") or 0)
+    if smem:
+        shape.append(f"{smem / 1024:.1f} KiB shared memory/block")
+    if shape:
+        notes.append("Launch: " + ", ".join(shape) + ".")
+    if o.get("blocks_per_sm") is not None:
+        others = ", ".join(f"{k} {v:.0f}" for k, v in o["limits"].items() if k not in o["limiters"])
+        notes.append(f"At most {o['blocks_per_sm']:.0f} block(s) per SM, limited by {' and '.join(o['limiters'])}"
+                     + (f" (the other limits allow: {others})" if others else "") + ".")
+    th, ach = d.get("occupancy_theoretical_pct"), d.get("occupancy_pct")
+    if th is not None or ach is not None:
+        txt = []
+        if th is not None:
+            w = d.get("warps_per_sm_theoretical")
+            txt.append(f"theoretical {th:.1f} %" + (f" ({w:.1f} warps/SM)" if w is not None else ""))
+        if ach is not None:
+            w = d.get("warps_per_sm")
+            txt.append(f"achieved {ach:.1f} %" + (f" ({w:.1f} warps/SM)" if w is not None else ""))
+        notes.append("Occupancy: " + ", ".join(txt) + ".")
+    waves = d.get("waves")
+    if o.get("gap") == "grid":
+        need = ""
+        if o.get("blocks_per_sm") and d.get("sm_count"):
+            need = (f" Reaching the theoretical occupancy needs {o['blocks_per_sm'] * d['sm_count']:.0f} blocks "
+                    f"({o['blocks_per_sm']:.0f} per SM)" + (f", the grid has {d['grid']:.0f}" if d.get("grid") else "")
+                    + ".")
+        notes.append(f"The grid is only {waves:.2f} wave(s): SMs get fewer blocks than they could hold, so the "
+                     "achieved occupancy stays below the theoretical one." + need)
+    elif o.get("gap") == "tail":
+        notes.append("Achieved occupancy well below theoretical"
+                     + (f" with {waves:.2f} waves" if waves is not None else "")
+                     + ": partial last wave, uneven block durations, or blocks waiting on each other.")
+    elif waves is not None and waves < 1:
+        notes.append(f"The grid is {waves:.2f} wave(s): some SMs get no block at all.")
+    res = [x for x in o.get("limiters", []) if x not in ("warps", "blocks")]
+    if th is not None and th < 50 and res:
+        notes.append(f"The theoretical occupancy itself is capped by {' and '.join(res)} per block: lowering them "
+                     "(smaller tiles, fewer registers per thread) lets more blocks share an SM.")
+    return notes
+
+
 def bound(d: dict[str, Any]) -> str:
     sm, mem = d.get("sm_pct"), d.get("memory_pct")
     if sm is None or mem is None:
         return "?"
-    if max(sm, mem) < 40:
-        return "latency-bound"  # neither units nor memory near their peak: too little parallelism
+    occ = d.get("occupancy_pct")
+    if max(sm, mem) < PEAK_MID and occ is not None and occ < OCC_LOW:
+        return "occupancy-bound"  # nothing saturated and too few warps in flight to hide latency
+    if max(sm, mem) < PEAK_LOW:
+        return "latency-bound"  # neither units nor memory near their peak, though warps are there
     if mem >= sm * 1.2:
         return "memory-bound"
     if sm >= mem * 1.2:
@@ -135,28 +245,42 @@ def summarize(launches: list[dict[str, Any]]) -> list[dict[str, Any]]:
         row: dict[str, Any] = {"name": name, "category": category(name), "launches": len(ds),
                                "time_us": sum(d.get("duration_us") or 0 for d in ds)}
         row["share"] = row["time_us"] / total
-        for col in ("sm_pct", "memory_pct", "dram_pct", "l2_pct", "l1_pct", "tensor_pct", "occupancy_pct"):
+        for col in MEAN_COLS:
             vals = [(d[col], wi) for d, wi in zip(ds, w) if d.get(col) is not None]
             if vals:
                 row[col] = sum(v * wi for v, wi in vals) / sum(wi for _, wi in vals)
-        for col in ("grid", "block", "registers"):
-            if ds[0].get(col) is not None:
+        for col in COLUMNS:
+            if col not in MEAN_COLS and col != "duration_us" and ds[0].get(col) is not None:
                 row[col] = ds[0][col]
+        row.update(occupancy(row))
         row["bound"] = bound(row)
         out.append(row)
     return sorted(out, key=lambda r: -r["time_us"])
 
 
+CACHE_VERSION = 2  # bump when the summary gains fields: older caches are rebuilt from the report
+
+
 def load_report(rep: Path) -> dict[str, Any]:
     """Summary of an .ncu-rep, cached next to it as <name>.json."""
     cache = rep.with_suffix(".json")
+    old: dict[str, Any] | None = None
     if cache.exists() and cache.stat().st_mtime >= rep.stat().st_mtime:
-        return json.loads(cache.read_text(encoding="utf-8"))
+        old = json.loads(cache.read_text(encoding="utf-8"))
+        if old.get("version") == CACHE_VERSION:
+            return old
     if not available():
+        if old and old.get("kernels"):
+            # An older cache and no ncu to rebuild it: keep its figures, recompute the verdicts.
+            for k in old["kernels"]:
+                k.update(occupancy(k))
+                k["bound"] = bound(k)
+            old["note"] = "summary from an older cache (ncu not in PATH): occupancy details missing"
+            return old
         return {"error": "ncu not in PATH: cannot read the report here"}
     try:
         kernels = summarize(parse_raw(export_raw(rep)))
-        res: dict[str, Any] = {"report": rep.name, "kernels": kernels}
+        res: dict[str, Any] = {"report": rep.name, "version": CACHE_VERSION, "kernels": kernels}
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         res = {"report": rep.name, "error": str(e)}
     cache.write_text(json.dumps(res, indent=2), encoding="utf-8")

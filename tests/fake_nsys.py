@@ -28,7 +28,7 @@ MEM = '''
 '''
 
 
-def write_sqlite(path, with_metrics):
+def write_sqlite(path, with_metrics, start_unix=None):
     import sqlite3
     path.unlink(missing_ok=True)
     con = sqlite3.connect(path)
@@ -56,6 +56,12 @@ def write_sqlite(path, with_metrics):
                     v = 0
                 rows.append((ts, ts, 1, mid, v))
         con.executemany("INSERT INTO GPU_METRICS VALUES (?, ?, ?, ?, ?)", rows)
+        if start_unix is not None:
+            # Timestamps count from the session start; the first sample above is 1 s after it.
+            con.execute("CREATE TABLE TARGET_INFO_SESSION_START_TIME (utcEpochNs INTEGER, utcTime TEXT, "
+                        "localTime TEXT)")
+            con.execute("INSERT INTO TARGET_INFO_SESSION_START_TIME VALUES (?, '', '')",
+                        (int((start_unix - 1.0) * 1e9),))
     else:
         con.execute("CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (start INTEGER, end INTEGER)")
     con.commit()
@@ -90,12 +96,14 @@ def main():
             f.unlink()
         return 0
     if cmd == "profile":
-        Path(opt(args, "--output") + ".nsys-rep").write_text("metrics")
+        import time
+        Path(opt(args, "--output") + ".nsys-rep").write_text(f"metrics\n{time.time() + 0.3}")
         # Like the real one: the application killed at the end of --duration gives exit code 143.
         return 143 if opt(args, "--duration") else 0
     if cmd == "export":
         rep, out = Path(args[-1]), opt(args, "--output")
-        write_sqlite(Path(out), rep.read_text() == "metrics")
+        kind, _, start = rep.read_text().partition("\n")
+        write_sqlite(Path(out), kind == "metrics", float(start) if start else None)
         return 0
     if cmd == "shutdown":
         return 0

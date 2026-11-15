@@ -2,7 +2,8 @@
 # vLLM is started by the 2-Spark recipe (head + headless worker); infer-eval runs on the head node
 # and attaches to its API. Both nodes' GPUs are recorded: the head locally, the worker over ssh.
 # Before running: check the inter-Spark link (>= 184 Gbit/s), key-based ssh head -> worker,
-# infer-eval installed on the worker (uv sync --extra gpu), clocks NTP-synced on both nodes.
+# infer-eval installed on the worker (uv sync --extra gpu), nsys and counter access on both nodes,
+# clocks NTP-synced on both nodes.
 campaign: spark2-deepseek-v4-flash
 machine: spark-1+spark-2
 registry: models.yaml
@@ -24,7 +25,7 @@ slo: {ttft_ms: 3000, itl_ms: 60, attainment: 0.95}
 gpu:
   hz: 5
   remote: [{host: spark-2, workdir: ~/infer-eval}]             # the worker node (ssh alias)
-  metrics: {scenarios: [prefill, decode, sweep], capture_s: 10}  # Nsight GPU Metrics: head node only
+  metrics: {scenarios: [prefill, decode, sweep], capture_s: 10}  # Nsight GPU Metrics: head locally, worker over ssh
 
 scenarios:
   - {name: prefill, kind: prefill, prompt_tokens: [512, 2048, 8192, 32768], warmup_s: 20, duration_s: 60, repeats: 1}

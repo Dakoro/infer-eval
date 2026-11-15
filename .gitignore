@@ -31,3 +31,6 @@ results/**
 
 # Corpus de prompts (référencé par examples/l1-bonsai.yaml)
 book.txt
+
+# git bundles used to move the repository around
+*.bundle

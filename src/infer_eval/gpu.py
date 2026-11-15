@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-import re
+import json
 import re
 import select
 import shlex
@@ -253,6 +253,75 @@ class _RemoteRecorder:
         self.fetched = ok
         if not ok:
             self.log(f"   ! could not copy the GPU trace back from {self.node.host}")
+
+
+class RemoteMetricsCapture:
+    """Nsight GPU Metrics on another node: `infer-gpu counters` over ssh, timed on the wall clock.
+
+    The remote side waits until the requested Unix time, samples for `length_s`, summarises the
+    capture itself (nsys export runs there) and the summary is copied back. Its first sample is
+    dated by the nsys session start (UTC), then placed on the local clock like remote NVML traces:
+    the nodes must be NTP-synchronised.
+    """
+
+    def __init__(self, node, d: Path, t0: float, start_s: float, length_s: float, inside: bool, hz: int,
+                 metric_set: str | None, log, fetch_report: bool = True):
+        self.node, self.d, self.t0, self.log = node, d, t0, log
+        self.tag = re.sub(r"[^A-Za-z0-9_.-]+", "-", node.host.split("@")[-1])
+        self.rdir = f"/tmp/infer-gpu/{uuid.uuid4().hex[:12]}"
+        self.fetch_report = fetch_report
+        # perf_counter -> wall clock on this machine, measured now.
+        self.wall_minus_perf = time.time() - time.perf_counter()
+        self.info: dict = {"host": node.host, "file": f"gpu_metrics.{self.tag}.nsys-rep",
+                           "planned_start_s": start_s, "planned_length_s": length_s, "planned_inside": inside}
+        self.window = (start_s, start_s + length_s)
+        devices = ",".join(str(g) for g in node.gpus) if node.gpus else "all"
+        start_at = t0 + start_s + self.wall_minus_perf
+        cmd = (f"mkdir -p {self.rdir} && cd {node.workdir} && exec {node.run} counters -d {length_s:g} "
+               f"-o {self.rdir}/gpu_metrics --gpus {devices} --hz {hz} --start-at {start_at:.3f} "
+               f"--summary {self.rdir}/gpu_metrics_summary.json" + (f" --set {shlex.quote(metric_set)}"
+                                                                   if metric_set else ""))
+        self.timeout = start_s + length_s + 600  # export of a 10 kHz capture takes a while on the node
+        self.proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", *node.ssh_args, node.host, cmd],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     text=True)
+
+    def finish(self):
+        try:
+            out, err = self.proc.communicate(timeout=max(30.0, self.t0 + self.timeout - time.perf_counter()))
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            out, err = self.proc.communicate()
+            self.info["error"] = "remote capture timed out"
+        scp = ["scp", "-q", "-o", "BatchMode=yes", *self.node.ssh_args]
+        summ = self.d / f"gpu_metrics_summary.{self.tag}.json"
+        p = subprocess.run([*scp, f"{self.node.host}:{self.rdir}/gpu_metrics_summary.json", str(summ)],
+                           capture_output=True, text=True)
+        if p.returncode != 0 or not summ.exists():
+            self.info.setdefault("error", f"no summary from {self.node.host} (exit code {self.proc.returncode}): "
+                                          + ((err or "") + (out or "")).strip()[-400:])
+        else:
+            s = json.loads(summ.read_text(encoding="utf-8"))
+            if s.get("start_unix") is not None:
+                self.info["start_s"] = s["start_unix"] - self.wall_minus_perf - self.t0
+                self.info["start_source"] = s.get("start_source")
+                self.info["capture_s"] = s.get("duration_s")
+                lo, hi = self.window
+                end = self.info["start_s"] + (s.get("duration_s") or 0)
+                # Inside the measurement window if it began no earlier than planned and ended before
+                # the planned end plus the nsys start-up delay.
+                self.info["overlaps_window"] = bool(self.info["planned_inside"] and self.info["start_s"] >= lo - 0.5
+                                                    and end <= hi + 5)
+            if s.get("error"):
+                self.info["error"] = s["error"]
+            if self.fetch_report:
+                subprocess.run([*scp, f"{self.node.host}:{self.rdir}/gpu_metrics.nsys-rep",
+                                str(self.d / self.info["file"])], capture_output=True, text=True)
+        subprocess.run(["ssh", "-o", "BatchMode=yes", *self.node.ssh_args, self.node.host,
+                        f"rm -rf {shlex.quote(self.rdir)}"], capture_output=True)
+        (self.d / f"gpu_metrics.{self.tag}.json").write_text(json.dumps(self.info, indent=2), encoding="utf-8")
+        if self.info.get("error"):
+            self.log(f"   ! GPU metrics on {self.node.host}: {self.info['error'].strip()[:200]}")
 
 
 def _recorder_importable() -> bool:

@@ -201,7 +201,7 @@ class Runner:
             # CLOCK_MONOTONIC), which the GPU recorder also uses for its samples.
             t0 = time.perf_counter()
             captures = [c for c in (self._kernel_capture(a, level, rep, warm, dur, d, t0),
-                                    self._metrics_capture(level, rep, warm, dur, d, t0)) if c]
+                                    *self._metrics_capture(level, rep, warm, dur, d, t0)) if c]
             try:
                 if level.rate is not None:
                     recs = asyncio.run(open_loop(spec, level.rate, seed=self.c.seed + rep, t0=t0))
@@ -327,7 +327,7 @@ class Runner:
             return None
         from infer_gpu import kernels
         if not kernels.available():
-            self.log("   ! GPU metrics skipped: nsys not found in PATH")
+            self.log("   ! GPU metrics skipped on this node: nsys not found in PATH")
             return None
         try:
             return _MetricsSession(self.log)
@@ -336,18 +336,25 @@ class Runner:
             return None
 
     def _metrics_capture(self, level: Level, rep: int, warm: float, dur: float, d: Path,
-                         t0: float) -> "_Capture | None":
-        ms = self._metrics_session
-        if rep != 1 or ms is None or not self._metrics_wanted(level.scenario.name, level.label):
-            return None
-        from infer_gpu import hwmetrics
+                         t0: float) -> list:
+        """GPU Metrics captures of this level: the local GPUs, and every remote node over ssh."""
         g = self.c.gpu
+        if rep != 1 or not self._metrics_wanted(level.scenario.name, level.label):
+            return []
         # Inside the measurement window: hardware sampling barely perturbs the engine, which is not traced.
         offset = min(2.0, dur * 0.1)
         length = max(0.5, min(g.metrics_capture_s, dur - offset))
-        devices = ",".join(str(x) for x in g.gpus) if g.gpus else "all"
-        return _Capture(ms.session, d, t0, warm + offset, length, True, self.log, name="gpu_metrics",
-                        extra=hwmetrics.start_args(devices, g.metrics_hz, g.metrics_set))
+        out: list = []
+        ms = self._metrics_session
+        if ms is not None:
+            from infer_gpu import hwmetrics
+            devices = ",".join(str(x) for x in g.gpus) if g.gpus else "all"
+            out.append(_Capture(ms.session, d, t0, warm + offset, length, True, self.log, name="gpu_metrics",
+                                extra=hwmetrics.start_args(devices, g.metrics_hz, g.metrics_set)))
+        for node in g.remote:
+            out.append(gpu.RemoteMetricsCapture(node, d, t0, warm + offset, length, True, g.metrics_hz,
+                                                g.metrics_set, self.log))
+        return out
 
     # ----------------------------------------------------------------- check
     def check(self) -> bool:

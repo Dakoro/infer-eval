@@ -121,7 +121,9 @@ gpu:
   remote: [{host: spark-2, workdir: ~/infer-eval}]   # options : run, gpus, ssh_args
 ```
 
-À chaque palier, `infer-gpu record --until-stdin-eof` est lancé sur le nœud distant ; il s'arrête quand la session ssh se ferme, puis sa trace est rapatriée en `gpu_trace.<hôte>.csv`. Les horloges monotones différant d'une machine à l'autre, les échantillons distants sont replacés sur l'horloge locale via l'heure système : les nœuds doivent être synchronisés en NTP (`chronyc tracking`, écart de quelques ms). Prérequis : connexion ssh par clé du nœud principal vers les autres (déjà en place après la configuration de cluster NVIDIA), et infer-eval installé sur chaque nœud (`uv sync --extra gpu`). Le rapport additionne puissance et énergie de tous les GPU, et prend la somme des bandes passantes crêtes pour le calcul de bande passante utilisée (`--peak-bw-gbs` s'entend par GPU). Les GPU Metrics Nsight ne sont capturés que sur le nœud principal.
+À chaque palier, `infer-gpu record --until-stdin-eof` est lancé sur le nœud distant ; il s'arrête quand la session ssh se ferme, puis sa trace est rapatriée en `gpu_trace.<hôte>.csv`. Les horloges monotones différant d'une machine à l'autre, les échantillons distants sont replacés sur l'horloge locale via l'heure système : les nœuds doivent être synchronisés en NTP (`chronyc tracking`, écart de quelques ms). Prérequis : connexion ssh par clé du nœud principal vers les autres (déjà en place après la configuration de cluster NVIDIA), et infer-eval installé sur chaque nœud (`uv sync --extra gpu`). Le rapport additionne puissance et énergie de tous les GPU, et prend la somme des bandes passantes crêtes pour le calcul de bande passante utilisée (`--peak-bw-gbs` s'entend par GPU).
+
+Si `gpu.metrics` est activé, les GPU Metrics Nsight sont aussi capturées sur chaque nœud distant : `infer-gpu counters` y est lancé par ssh au début du palier avec `--start-at` (heure système de début de la fenêtre de capture) ; il échantillonne, exporte et résume la capture sur place, puis le résumé (`gpu_metrics_summary.<hôte>.json`) et le rapport (`gpu_metrics.<hôte>.nsys-rep`) sont rapatriés. Le début réel de la collecte est daté par l'heure UTC de la session nsys, puis replacé sur l'horloge locale comme les traces NVML. Le rapport affiche une ligne par nœud dans le tableau des unités matérielles et préfixe les diagnostics distants par `[hôte]`. Prérequis supplémentaires sur le nœud distant : nsys dans le `PATH` et accès aux compteurs (section suivante). Les chronogrammes ne montrent que les GPU Metrics du nœud principal.
 
 Campagnes prêtes : `examples/spark-bonsai.yaml` et `examples/spark-gptoss120b.yaml` (un Spark, llama.cpp), `examples/spark2-deepseek-v4-flash.yaml` (deux Spark, vLLM en attach).
 
@@ -133,14 +135,14 @@ NVML dit *combien* le GPU travaille (puissance, horloges, taux d'occupation). Po
 | --- | --- | --- | --- | --- | --- |
 | NVML GPM (`gpm_*`) | SM, tensor, DRAM | nul | non (réservé Hopper+ datacenter) | à vérifier (`infer-gpu info`) | à vérifier |
 | Nsight Systems GPU Metrics (`gpu.metrics`, `infer-gpu counters`) | SM actifs, émission d'instructions, tensor actifs, DRAM lecture/écriture, warps en vol, PCIe, à ~10 kHz, sur tout le système | faible : le moteur n'est pas tracé | oui | oui | probable, à vérifier |
-| Nsight Compute (`infer-gpu ncu`) | par kernel : % du pic des SM, mémoire, DRAM, L2, tensor, occupation, verdict compute/memory/latency-bound | très élevé : rejoue chaque kernel | oui | oui | oui |
+| Nsight Compute (`infer-gpu ncu`) | par kernel : % du pic des SM, mémoire, DRAM, L2, tensor, occupation théorique et atteinte, ressource limitante, vagues, verdict compute/memory/occupancy/latency-bound | très élevé : rejoue chaque kernel | oui | oui | oui |
 
 Prérequis communs aux deux outils Nsight :
 - accès aux compteurs de performance : root, ou l'option du pilote `NVreg_RestrictProfilingToAdminUsers=0` ; sinon erreur `ERR_NVGPUCTRPERM` ;
 - aucun autre profileur ne doit les tenir : arrêter `dcgm-exporter` / le profilage DCGM pendant la campagne (« Already under profiling ») ;
 - `nsys profile --gpu-metrics-devices=help` liste les GPU pris en charge sur la machine.
 
-Les GPU Metrics sont capturés dans la fenêtre de mesure de chaque palier, via une session nsys dédiée qui n'exécute qu'un `sleep` : le moteur n'est pas instrumenté. Le début de la capture est placé sur la chronologie du palier au moment où `nsys start` rend la main (à quelques dixièmes de seconde près) ; le rapport donne donc les moyennes par palier et une courbe dans le chronogramme, pas d'attribution fine par phase.
+Les GPU Metrics sont capturés dans la fenêtre de mesure de chaque palier, via une session nsys dédiée qui n'exécute qu'un `sleep` : le moteur n'est pas instrumenté. Diagnostic « matérialisation intermédiaire » : quand l'écriture DRAM atteint au moins la moitié de la lecture (lecture ≥ 15 % du pic), les données sont écrites puis relues — typiquement des poids décompressés dans un tampon avant un GEMM (cuBLAS forcé sur un modèle quantifié) — et le diagnostic « poids lus une fois par pas » n'est plus donné. Le début de la capture est placé sur la chronologie du palier au moment où `nsys start` rend la main (à quelques dixièmes de seconde près) ; le rapport donne donc les moyennes par palier et une courbe dans le chronogramme, pas d'attribution fine par phase.
 
 Nsight Compute ne doit jamais servir à mesurer des latences : il sérialise le GPU. On l'applique à un programme court et autonome, et on place le rapport dans `results/<campagne>/ncu/` pour que `infer-gpu report` l'ajoute. Exemples :
 
@@ -157,6 +159,18 @@ uv run infer-gpu ncu run -o results/x/ncu/vllm-decode --skip 5000 --count 30 -- 
 ```
 
 `--kernels` change la sélection (expression régulière sur le nom des kernels ; par défaut, GEMM et attention). `--skip` compte les lancements qui correspondent au filtre.
+
+`infer-gpu ncu show` (et la section Nsight Compute du rapport) lit aussi les sections Occupancy et LaunchStats :
+
+| Colonne | Source | Lecture |
+| --- | --- | --- |
+| `occ th/ach` | `sm__maximum_warps_per_active_cycle_pct` / `sm__warps_active` | occupation que permettent les ressources du lancement / occupation mesurée |
+| `blk/SM`, `limited by` | `launch__occupancy_limit_{registers,shared_mem,warps,blocks}` | blocs par SM : le plus petit des plafonds, et la ou les ressources qui le fixent ; `/ grid` si la grille a moins de blocs que les SM n'en accueilleraient |
+| `waves` | `launch__waves_per_multiprocessor` | moins de 1 : une partie des SM (ou des emplacements de blocs) reste vide |
+
+Verdicts : *memory-bound* / *compute-bound* quand un côté domine ; *occupancy-bound* quand aucune unité ne dépasse 60 % et que moins de 25 % des emplacements de warps sont occupés (trop peu de warps pour masquer la latence) ; *latency-bound* quand aucune unité ne dépasse 40 % alors que les warps sont là. Pour les kernels lourds (≥ 5 % du temps, `--min-share`) ou limités par l'occupation, une explication suit le tableau : forme du lancement, plafond de blocs par SM, écart théorique / atteint, nombre de blocs qu'il faudrait. Les résumés mis en cache à côté des `.ncu-rep` par une version antérieure sont recalculés.
+
+Exemple (décodage à 16 utilisateurs, RTX 4070 Laptop, Bonsai-8B) : `mul_mat_q` passe de *balanced* à *occupancy-bound* — 2 blocs par SM au plus (registres et mémoire partagée), occupation théorique 33 %, atteinte 17 % parce que la grille stream-K n'a que 36 blocs (0,5 vague) quand 72 rempliraient les deux emplacements.
 
 ### Ce que mesure le rapport (`gpu-report.md`)
 

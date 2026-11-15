@@ -225,10 +225,65 @@ def test_ncu_raw_parsing_and_verdicts():
     assert gemv["category"] == "gemm"
     assert rows["ampere_bf16_s16816gemm"]["bound"] == "compute-bound"
     assert rows["ampere_bf16_s16816gemm"]["tensor_pct"] == 72
-    assert rows["flash_attn_ext_f16"]["bound"] == "latency-bound"
+    # 35 % SM, 20 % memory, 20 % of the warp slots: nothing saturated, too few warps.
+    assert rows["flash_attn_ext_f16"]["bound"] == "occupancy-bound"
     argv = ncu.run_argv(Path("o"), ["llama-batched-bench", "-m", "x"], skip=100, count=5)
     assert argv[:3] == ["ncu", "--target-processes", "all"] and "regex:" in argv[argv.index("--kernel-name") + 1]
     assert argv[-3:] == ["llama-batched-bench", "-m", "x"]
+
+
+def test_ncu_occupancy_of_mmq_decode(tmp_path, monkeypatch, capsys):
+    """Decode at 16 users on the RTX 4070 Laptop: mul_mat_q limited by occupancy, not "balanced"."""
+    import fake_ncu
+    rows = {r["name"].split("<")[0]: r for r in ncu.summarize(ncu.parse_raw(fake_ncu.RAW_MMQ))}
+    mmq = rows["mul_mat_q"]
+    assert mmq["bound"] == "occupancy-bound"
+    assert mmq["occupancy_theoretical_pct"] == pytest.approx(33.33) and mmq["occupancy_pct"] == pytest.approx(16.67)
+    assert mmq["blocks_per_sm"] == 2 and mmq["limiters"] == ["registers", "shared memory"]
+    assert mmq["gap"] == "grid" and mmq["waves"] == 0.5
+    assert mmq["smem_dynamic_b"] == pytest.approx(43010)  # Kbyte -> bytes
+    assert ncu.limiter_label(mmq) == "regs+smem / grid"
+    notes = " ".join(ncu.occupancy_notes(mmq))
+    assert "At most 2 block(s) per SM, limited by registers and shared memory" in notes
+    assert "needs 72 blocks (2 per SM), the grid has 36" in notes and "capped by registers and shared memory" in notes
+    assert rows["flash_attn_ext_f16"]["bound"] == "memory-bound"
+    assert rows["quantize_mmq_q8_1"]["bound"] == "latency-bound"  # 30 % of the warps there, still no unit busy
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    f = bindir / "ncu"
+    f.write_text(f"#!/bin/sh\nexec {sys.executable} {HERE / 'fake_ncu.py'} \"$@\"\n")
+    f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_NCU_RAW", "mmq")
+    rep = tmp_path / "decode-n16.ncu-rep"
+    rep.write_text("fake")
+    # An older cache (no version) next to the report is rebuilt, not trusted.
+    rep.with_suffix(".json").write_text(json.dumps({"kernels": [{"name": "x", "bound": "balanced"}]}))
+    os.utime(rep, (time.time() - 10, time.time() - 10))
+    from infer_gpu.cli import main as gpu_main
+    assert gpu_main(["ncu", "show", str(rep)]) == 0
+    out = capsys.readouterr().out
+    assert "occ th/ach" in out and "33% / 17%" in out and "regs+smem / grid" in out and "0.50" in out
+    assert "occupancy-bound" in out and "balanced" not in out and "needs 72 blocks" in out
+    assert json.loads(rep.with_suffix(".json").read_text())["version"] == ncu.CACHE_VERSION
+
+
+def test_intermediate_materialisation_rule():
+    """DRAM write close to read: decompress-then-GEMM (cuBLAS forced, RTX 4070), not weight streaming."""
+    def f(rd, wr, tens, sm, kind="decode"):
+        std = {"dram_read": rd, "dram_write": wr, "dram_total": rd + wr, "tensor_active": tens,
+               "sm_active": sm, "warps_in_flight": 15}
+        return hwmetrics.findings({"std": std}, kind)
+    cublas = f(35, 36, 6, 86)
+    assert any(x.startswith("Intermediate materialisation") for x in cublas)
+    assert not any("Typical of decode" in x for x in cublas)
+    assert any("Memory-bound" in x and "write 36%" in x for x in cublas)
+    assert any(x.startswith("Intermediate materialisation") and "activations" in x
+               for x in f(26, 26, 47, 93, "prefill"))
+    for rd, wr, tens, sm in [(65, 1, 0, 82), (31, 3, 11, 86), (9, 11, 33, 93)]:  # MMQ: N=1, N=16, prefill
+        assert not any("materialisation" in x for x in f(rd, wr, tens, sm)), (rd, wr)
+    assert any("Typical of decode: weights streamed once per step" in x for x in f(65, 1, 0, 82))
 
 
 # ---------------------------------------------------------------- end to end
@@ -361,7 +416,11 @@ def test_campaign_records_a_remote_node(tmp_path, fake_nvml, monkeypatch):
     server = bindir / "llama-server"
     server.write_text(f"#!/bin/sh\nexec {sys.executable} {MOCK} --flavor llamacpp \"$@\"\n")
     server.chmod(server.stat().st_mode | stat.S_IEXEC)
+    nsys = bindir / "nsys"
+    nsys.write_text(f"#!/bin/sh\nexec {sys.executable} {HERE / 'fake_nsys.py'} \"$@\"\n")
+    nsys.chmod(nsys.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_NSYS_STATE", str(tmp_path / "nsys-state"))
     import socket
     sk = socket.socket()
     sk.bind(("127.0.0.1", 0))
@@ -380,6 +439,7 @@ def test_campaign_records_a_remote_node(tmp_path, fake_nvml, monkeypatch):
         gpu:
           hz: 20
           remote: [{{host: user@spark-2, workdir: '{tmp_path}', run: '{sys.executable} -m infer_gpu'}}]
+          metrics: {{capture_s: 1, hz: 1000}}
         models:
           demo:
             params_b: 1
@@ -408,5 +468,15 @@ def test_campaign_records_a_remote_node(tmp_path, fake_nvml, monkeypatch):
     lo, hi = s["t0_perf"], s["t0_perf"] + 2.5
     # Same machine in the test: the remote samples land inside the level on the local clock.
     assert any(lo <= t <= hi for t in ts.traces[100].t)
+    # GPU Metrics on the remote node too: summary computed there, copied back, dated on the local clock.
+    gi = json.loads((d / "gpu_metrics.spark-2.json").read_text())
+    assert "error" not in gi and gi["start_source"] == "nsys session start" and gi["overlaps_window"] is True
+    assert 0.5 <= gi["start_s"] <= 2.5 and gi["capture_s"] == pytest.approx(2, abs=0.01)
+    assert (d / "gpu_metrics_summary.spark-2.json").exists() and (d / "gpu_metrics.spark-2.nsys-rep").exists()
+    assert (d / "gpu_metrics.json").exists()  # the local capture as before
     md = build(root, with_plots=False, log=lambda m: None).read_text()
     assert "| Host |" in md and "spark-2" in md
+    assert "one line per node" in md and "| P32-O16-N1 | spark-2 |" in md and "| P32-O16-N1 | local |" in md
+    assert "[spark-2] Memory-bound (hardware counters)" in md
+    lv = (root / "gpu_levels.csv").read_text()
+    assert "hwr.spark-2.sm_active" in lv and "hw_remote" not in lv.splitlines()[0]
