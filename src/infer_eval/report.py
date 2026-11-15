@@ -55,7 +55,7 @@ def aggregate(runs: list[dict]) -> list[dict]:
                                 "output_tokens", "concurrency", "rate")}
         agg["repeats"] = len(rs)
         for k in first:
-            if k in agg or k in ("repeat", "started", "campaign", "machine"):
+            if k in agg or k in ("repeat", "started", "campaign", "machine", "t0_perf"):
                 continue
             vals = [r[k] for r in rs if isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool)]
             if vals:

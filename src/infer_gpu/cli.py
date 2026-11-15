@@ -1,0 +1,274 @@
+"""Command line: infer-gpu info | record | analyze | report | kernels."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+def _gpus(s: str | None) -> list[int] | None:
+    return [int(x) for x in s.split(",")] if s else None
+
+
+def _print_stats(a: dict) -> None:
+    def f(k, fmt="{:.1f}"):
+        v = a.get(k)
+        return "–" if v is None else fmt.format(v)
+    print(f"samples {f('samples', '{:.0f}')}  ({f('hz')} Hz)")
+    print(f"power   {f('power_w_mean')} W mean, {f('power_w_p95')} W p95, {f('power_ratio', '{:.0%}')} of limit")
+    print(f"energy  {f('energy_j')} J ({a.get('energy_source', '–')})")
+    print(f"clock   {f('sm_mhz_mean', '{:.0f}')} MHz SM ({f('sm_clock_ratio', '{:.0%}')} of max), "
+          f"min {f('sm_mhz_min', '{:.0f}')}")
+    print(f"util    {f('util_pct_mean', '{:.0f}')} % NVML;  GPM: SM {f('gpm_sm_util_mean', '{:.0f}')} %, "
+          f"tensor {f('gpm_tensor_mean', '{:.0f}')} %, DRAM BW {f('gpm_dram_bw_mean', '{:.0f}')} %")
+    print(f"temp    max {f('temp_c_max', '{:.0f}')} °C, slope {f('temp_slope_c_per_min', '{:+.1f}')} °C/min")
+    print(f"VRAM    peak {f('mem_used_mib_max', '{:.0f}')} MiB ({f('mem_used_ratio', '{:.0%}')})")
+    thr = {k[4:]: v for k, v in a.items() if k.startswith("thr_") and v}
+    print("limits  " + (", ".join(f"{k} {v:.0%}" for k, v in thr.items()) if thr else "none active"))
+    for k in ("j_per_out_tok", "mbu", "prefill_tflops", "idle_in_flight"):
+        if a.get(k) is not None:
+            print(f"{k:<8}{a[k]:.3g}")
+    for x in a.get("findings", []):
+        print(f"  - {x}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="infer-gpu", description="GPU behaviour during LLM inference")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("info", help="GPUs, their limits, and which metrics can be measured")
+    p.add_argument("--gpus", help="NVML indices, e.g. 0,1 (default: all)")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("record", help="sample NVML into a CSV until stopped (or around a command)")
+    p.add_argument("-o", "--out", default="gpu_trace.csv")
+    p.add_argument("--hz", type=float, default=20.0)
+    p.add_argument("--gpus")
+    p.add_argument("--duration", type=float, help="stop after this many seconds")
+    p.add_argument("--no-gpm", action="store_true", help="skip GPM metrics (Hopper+)")
+    p.add_argument("--gpm-interval", type=float, default=0.1, help="seconds between GPM snapshots")
+    p.add_argument("--no-pcie", action="store_true")
+    p.add_argument("--pcie-period", type=float, default=1.0)
+    p.add_argument("command", nargs=argparse.REMAINDER, help="-- command to run while recording")
+
+    p = sub.add_parser("analyze", help="analyse one trace, or one infer-eval run directory")
+    p.add_argument("path", help="gpu_trace.csv, or results/<campaign>/<model>/<engine>/<scenario>/<level>/r<n>")
+    p.add_argument("--from", dest="t_from", type=float, default=0.0, help="window start, s after trace start")
+    p.add_argument("--to", dest="t_to", type=float, help="window end, s after trace start")
+    p.add_argument("--peak-bw-gbs", type=float)
+    p.add_argument("--plot", help="write a timeline PNG here")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("report", help="GPU report for an infer-eval campaign")
+    p.add_argument("results", help="results/<campaign> directory")
+    p.add_argument("--peak-bw-gbs", type=float, help="GPU memory bandwidth (overrides the NVML estimate)")
+    p.add_argument("--peak-tflops", type=float, help="dense tensor TFLOPS at the run precision, for MFU")
+    p.add_argument("--no-plots", action="store_true")
+
+    p = sub.add_parser("kernels", help="GPU time by kernel category in an .nsys-rep capture")
+    p.add_argument("rep")
+    p.add_argument("--wall-s", type=float, help="capture duration, for the busy fraction")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("counters", help="sample GPU hardware counters (Nsight GPU Metrics) for N seconds")
+    p.add_argument("-d", "--duration", type=float, default=10.0)
+    p.add_argument("-o", "--out", default="gpu_metrics", help="report name (without .nsys-rep)")
+    p.add_argument("--gpus", default="all", help="nsys GPU ids (see nsys profile --gpu-metrics-devices=help)")
+    p.add_argument("--hz", type=int, default=10000)
+    p.add_argument("--set", dest="metric_set", help="metric set alias (nsys profile --gpu-metrics-set=help)")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("metrics", help="summarise the GPU Metrics of an .nsys-rep (or its .sqlite export)")
+    p.add_argument("rep")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("ncu", help="Nsight Compute: hardware-unit use of the heavy kernels of a command")
+    nsub = p.add_subparsers(dest="ncu_cmd", required=True)
+    q = nsub.add_parser("run", help="run a command under ncu (slow: never use it for latency figures)")
+    q.add_argument("-o", "--out", required=True, help="report path without extension, e.g. results/<c>/ncu/decode")
+    q.add_argument("--kernels", default=None, help="kernel-name regex (default: GEMM and attention kernels)")
+    q.add_argument("--skip", type=int, default=0, help="matching launches to skip first (warmup, prefill...)")
+    q.add_argument("--count", type=int, default=30, help="matching launches to profile")
+    q.add_argument("command", nargs=argparse.REMAINDER)
+    q = nsub.add_parser("show", help="table of an .ncu-rep")
+    q.add_argument("rep")
+    q.add_argument("--json", action="store_true")
+
+    a = ap.parse_args(argv)
+
+    if a.cmd == "info":
+        from .nvml import NvmlUnavailable
+        from .record import describe
+        try:
+            d = describe(_gpus(a.gpus))
+        except NvmlUnavailable as e:
+            print(f"infer-gpu: {e}")
+            return 3
+        if a.json:
+            print(json.dumps(d, indent=2))
+            return 0
+        s = d["system"]
+        print(f"driver {s['driver']}  CUDA {s['cuda_driver']}  NVML {s['nvml']}")
+        for g in d["devices"]:
+            print(f"\nGPU {g['index']}: {g['name']}  (sm_{(g['compute_capability'] or '?').replace('.', '')}, "
+                  f"{g['pci_bus_id']})")
+            print(f"  VRAM {(g['memory_total_mib'] or 0) / 1024:.1f} GiB, power limit {g['power_limit_w']} W, "
+                  f"max SM {g['max_sm_mhz']} MHz, max mem {g['max_mem_mhz']} MHz")
+            print(f"  peak memory bandwidth ≈ {g['peak_mem_bw_gbs_est']} GB/s "
+                  f"({g['memory_bus_width']}-bit bus; check against the datasheet)")
+            ok = [k for k, v in g["supported"].items() if v]
+            no = [k for k, v in g["supported"].items() if not v]
+            print(f"  measurable: {', '.join(ok)}" + (f"; not available: {', '.join(no)}" if no else ""))
+            print(f"  GPM (SM / tensor / DRAM activity): {', '.join(g['gpm']) if g['gpm'] else 'not supported'}")
+        return 0
+
+    if a.cmd == "record":
+        from .record import record
+        cmd = a.command[1:] if a.command and a.command[0] == "--" else a.command
+        return record(Path(a.out), a.hz, _gpus(a.gpus), a.duration, gpm=not a.no_gpm,
+                      gpm_interval_s=a.gpm_interval, pcie=not a.no_pcie, pcie_period_s=a.pcie_period,
+                      command=cmd or None, log=lambda m: print(m, file=sys.stderr))
+
+    if a.cmd == "analyze":
+        from .analysis import analyze, load_records
+        from .trace import load_infer_gpu, load_level
+        path = Path(a.path)
+        if path.is_dir():
+            ts = load_level(path)
+            summary = json.loads((path / "summary.json").read_text(encoding="utf-8")) \
+                if (path / "summary.json").exists() else {}
+            recs = load_records(path / "requests.jsonl")
+        else:
+            ts, recs = load_infer_gpu(path), None
+            first = min((tr.t[0] for tr in ts.traces.values() if tr.t), default=0.0)
+            summary = {"warmup_s": a.t_from, "duration_s": None if a.t_to is None else a.t_to - a.t_from,
+                       "t0_perf": first}
+        if ts is None or not ts.traces:
+            print("no GPU samples found")
+            return 1
+        res = analyze(ts, summary, recs, None, a.peak_bw_gbs)
+        if a.plot:
+            from .plots import timeline
+            timeline(ts, summary, recs, Path(a.plot), str(path))
+        if a.json:
+            print(json.dumps(res, indent=2, default=str))
+        else:
+            _print_stats(res)
+        return 0
+
+    if a.cmd == "report":
+        from .report import build
+        out = build(Path(a.results), a.peak_bw_gbs, a.peak_tflops, with_plots=not a.no_plots)
+        print(f"wrote {out}")
+        return 0
+
+    if a.cmd in ("counters", "metrics"):
+        import shutil
+        import subprocess
+        from . import hwmetrics
+        if a.cmd == "counters":
+            if shutil.which("nsys") is None:
+                print("nsys not found in PATH")
+                return 3
+            out = Path(a.out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            argv_ = ["nsys", "profile", "--trace=none", "--sample=none", "--cpuctxsw=none",
+                     *hwmetrics.start_args(a.gpus, a.hz, a.metric_set), f"--duration={a.duration:g}",
+                     f"--output={out}", "--force-overwrite=true", "sleep", f"{a.duration + 2:g}"]
+            rep = out.with_name(out.name + ".nsys-rep")
+            t_before = rep.stat().st_mtime if rep.exists() else None
+            pr = subprocess.run(argv_, capture_output=True, text=True)
+            # nsys ends the `sleep` when --duration elapses and returns its non-zero exit code:
+            # a fresh report, not the exit code, says whether the capture worked.
+            if not rep.exists() or rep.stat().st_mtime == t_before:
+                print(f"nsys exited with code {pr.returncode} without writing {rep}")
+                print((pr.stderr or pr.stdout)[-800:])
+                return pr.returncode or 1
+        else:
+            rep = Path(a.rep)
+        try:
+            db = rep if rep.suffix == ".sqlite" else hwmetrics.export_sqlite(rep)
+            res = hwmetrics.summarize_sqlite(db)
+        except RuntimeError as e:
+            print(e)
+            return 1
+        if a.json:
+            print(json.dumps({k: v for k, v in res.items() if k != "timeline"}, indent=2))
+            return 0
+        if res.get("error"):
+            print(res["error"])
+            return 1
+        print(f"{res['duration_s']:.1f} s at {res['hz'] or 0:.0f} Hz on {res['gpus']} GPU(s)")
+        for name, v in res["metrics"].items():
+            k = hwmetrics.key_of(name) or hwmetrics.clock_key(name)
+            if hwmetrics.clock_key(name):
+                v = hwmetrics.to_mhz(v)
+            print(f"  {v:8.1f}  {name}" + (f"   [{k}]" if k else ""))
+        if res.get("sm_idle_share") is not None:
+            print(f"  SMs idle in {res['sm_idle_share']:.0%} of the samples")
+        for x in hwmetrics.findings(res, None):
+            print(f"  - {x}")
+        return 0
+
+    if a.cmd == "ncu":
+        from . import ncu
+        if a.ncu_cmd == "run":
+            import subprocess
+            if not ncu.available():
+                print("ncu not found in PATH")
+                return 3
+            cmd = a.command[1:] if a.command and a.command[0] == "--" else a.command
+            if not cmd:
+                print("give the command to profile after --")
+                return 2
+            out = Path(a.out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            argv_ = ncu.run_argv(out, cmd, a.kernels or ncu.DEFAULT_REGEX, a.skip, a.count)
+            print("$ " + " ".join(argv_), file=sys.stderr)
+            rc = subprocess.run(argv_).returncode
+            rep = out.with_name(out.name + ".ncu-rep")
+            if not rep.exists():
+                print(f"no report written (ncu exit code {rc})")
+                return rc or 1
+        else:
+            rep = Path(a.rep)
+        res = ncu.load_report(rep)
+        if getattr(a, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0
+        if res.get("error"):
+            print(res["error"])
+            return 1
+        print(f"{'share':>6} {'SM':>5} {'mem':>5} {'DRAM':>5} {'tensor':>6} {'occ':>5}  verdict         kernel")
+        for k in res["kernels"]:
+            def g(c):
+                v = k.get(c)
+                return "  –" if v is None else f"{v:.0f}%"
+            print(f"{k['share']:6.0%} {g('sm_pct'):>5} {g('memory_pct'):>5} {g('dram_pct'):>5} {g('tensor_pct'):>6} "
+                  f"{g('occupancy_pct'):>5}  {k['bound']:<15} {k['name'][:70]}")
+        return 0
+
+    if a.cmd == "kernels":
+        from . import kernels
+        if not kernels.available():
+            print("nsys not found in PATH")
+            return 3
+        kern, mem = kernels.stats(Path(a.rep))
+        b = kernels.breakdown(kern, mem, a.wall_s)
+        if a.json:
+            print(json.dumps(b, indent=2))
+            return 0
+        print(f"{b['kernels']} kernels, {b['launches']} launches, {b['total_gpu_ms']:.1f} ms of GPU time")
+        for c, v in b["categories"].items():
+            print(f"  {c:<14}{v['share']:6.1%}  {v['time_ns'] / 1e6:10.1f} ms  {v['instances']:>8} calls")
+        print("top kernels:")
+        for t in b["top"]:
+            print(f"  {t['share']:6.1%}  {t['category']:<13} {t['name'][:100]}")
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

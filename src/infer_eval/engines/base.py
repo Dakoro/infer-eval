@@ -41,6 +41,9 @@ class EngineAdapter:
         self.container: str | None = None
         self._log = None
         self._model_id: str | None = None
+        # Command prefix (e.g. `nsys launch ...`) and the Nsight session it opens, if any.
+        self.wrap: list[str] = []
+        self.nsys_session: str | None = None
         port = spec.port or self.default_port
         self.base_url = (spec.url or f"http://127.0.0.1:{port}").rstrip("/")
         self.port = httpx.URL(self.base_url).port or port
@@ -78,6 +81,8 @@ class EngineAdapter:
         if self.artifact is None:
             raise EngineError(f"model {self.model.name} has no artifact for {self.name}")
         argv = self.launch_argv(slots, ctx_per_slot)
+        if self.wrap and not self.spec.image:
+            argv = [*self.wrap, *argv]
         if not self.spec.image and shutil.which(argv[0]) is None and not os.path.exists(argv[0]):
             raise EngineError(f"{self.name}: executable not found: {argv[0]}")
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -89,6 +94,11 @@ class EngineAdapter:
         return argv
 
     def stop(self) -> None:
+        if self.nsys_session:
+            from infer_gpu import kernels
+            kernels.shutdown(self.nsys_session)
+            self.nsys_session = None
+            self.wrap = []
         if self.container:
             subprocess.run(["docker", "stop", "-t", "20", self.container],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

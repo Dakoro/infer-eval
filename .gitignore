@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Résultats de campagnes : on ignore tout (traces, requêtes, captures Nsight)...
+results/**
+!results/**/
+# ... sauf les synthèses légères, utiles pour garder l'historique des mesures
+!results/*/manifest.json
+!results/*/report.md
+!results/*/gpu-report.md
+!results/*/levels.csv
+!results/*/gpu_levels.csv
+!results/*/summary.csv
+!results/*/native.csv
+!results/*/gpu_plots/*.png
+
+# Captures Nsight où qu'elles soient
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+
+# Correctifs appliqués
+*.patch
+*.rej
+*.orig
+
+# Corpus de prompts (référencé par examples/l1-bonsai.yaml)
+book.txt

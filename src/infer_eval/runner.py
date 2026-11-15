@@ -9,7 +9,9 @@ import json
 import platform
 import shlex
 import subprocess
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -76,6 +78,7 @@ class Runner:
         self.engines = [e for e in campaign.engines if not engines or e.name in engines]
         self.root = Path(campaign.output_dir) / campaign.name
         self._pools: dict[tuple[str, str], PromptPool] = {}
+        self._metrics_session: _MetricsSession | None = None
 
     # ------------------------------------------------------------------ plan
     def pairs(self):
@@ -147,12 +150,19 @@ class Runner:
         self.log(f"\n== {a.model.name} x {a.spec.name} [{s.name}] {len(todo)} runs ==")
         if a.launches:
             gpu.wait_cool(meas.cool_below_c, meas.cool_timeout_s, self.log)
+            self._maybe_wrap_nsys(a, s)
             argv = a.start(slots, ctx, base / "server.log")
             self.log(f"   started: {shlex.join(argv or [])}")
         a.wait_ready()
         pool = self._pool(a)
-        for level, rep in todo:
-            self._level(a, level, rep, base / level.label / f"r{rep}", pool)
+        self._metrics_session = self._start_metrics_session(s)
+        try:
+            for level, rep in todo:
+                self._level(a, level, rep, base / level.label / f"r{rep}", pool)
+        finally:
+            if self._metrics_session:
+                self._metrics_session.close()
+                self._metrics_session = None
         if a.launches:
             a.stop()
 
@@ -186,11 +196,20 @@ class Runner:
         raw_b, before = a.scrape_metrics()
         thr0 = gpu.throttle_counters()
         t_start = _dt.datetime.now().isoformat(timespec="seconds")
-        with gpu.Sampler(d / "gpu.csv") as sampler:
-            if level.rate is not None:
-                recs = asyncio.run(open_loop(spec, level.rate, seed=self.c.seed + rep))
-            else:
-                recs = asyncio.run(closed_loop(spec, level.concurrency or 1))
+        with gpu.Sampler(d / "gpu.csv", self.c.gpu, self.log) as sampler:
+            # One clock for everything: request times are relative to t0 (perf_counter, i.e.
+            # CLOCK_MONOTONIC), which the GPU recorder also uses for its samples.
+            t0 = time.perf_counter()
+            captures = [c for c in (self._kernel_capture(a, level, rep, warm, dur, d, t0),
+                                    self._metrics_capture(level, rep, warm, dur, d, t0)) if c]
+            try:
+                if level.rate is not None:
+                    recs = asyncio.run(open_loop(spec, level.rate, seed=self.c.seed + rep, t0=t0))
+                else:
+                    recs = asyncio.run(closed_loop(spec, level.concurrency or 1, t0=t0))
+            finally:
+                for c in captures:
+                    c.finish()
         raw_a, after = a.scrape_metrics()
         thr1 = gpu.throttle_counters()
 
@@ -209,14 +228,16 @@ class Runner:
             "engine": a.spec.name, "scenario": s.name, "kind": s.kind, "level": level.label,
             "repeat": rep, "prompt_tokens": level.prompt_tokens, "output_tokens": level.output_tokens,
             "concurrency": level.concurrency, "rate": level.rate, "warmup_s": warm, "duration_s": dur,
-            "started": t_start,
+            "started": t_start, "t0_perf": t0,
         }
         summ.update(analysis.summarize(rows, warm, dur, self.c.slo, level.output_tokens))
         summ.update(a.server_summary(before, after))
         missing = [m for m in a.expected_metrics() if after is None or m not in after]
         if missing:
             summ["missing_server_metrics"] = missing
-        summ.update(sampler.summary())
+        summ.update(sampler.summary(t0, warm, dur))
+        if summ.get("gpu_energy_j") and summ.get("system_out_tok_s"):
+            summ["gpu_j_per_out_tok"] = summ["gpu_energy_j"] / (summ["system_out_tok_s"] * dur)
         for k in thr1:
             if k in thr0:
                 summ[k] = round(thr1[k] - thr0[k], 1)
@@ -254,6 +275,79 @@ class Runner:
                 for r in rows:
                     self.log(f"   B={r['batch']:>3}  S_PP {r['s_pp_tok_s']:8.1f} tok/s  "
                              f"S_TG {r['s_tg_tok_s']:7.1f} tok/s")
+
+    # ------------------------------------------------------- kernel capture
+    def _kernel_wanted(self, scenario: str, level: str | None = None) -> bool:
+        g = self.c.gpu
+        if not g.kernels:
+            return False
+        if g.kernel_scenarios and scenario not in g.kernel_scenarios:
+            return False
+        return level is None or not g.kernel_levels or level in g.kernel_levels
+
+    def _maybe_wrap_nsys(self, a: EngineAdapter, s: Scenario) -> None:
+        if not self._kernel_wanted(s.name):
+            return
+        from infer_gpu import kernels
+        if a.spec.image:
+            self.log("   ! kernel capture skipped: not supported for engines run in Docker")
+        elif not kernels.available():
+            self.log("   ! kernel capture skipped: nsys not found in PATH")
+        else:
+            a.nsys_session = f"infer-eval-{uuid.uuid4().hex[:8]}"
+            a.wrap = kernels.launch_prefix(a.nsys_session)
+            self.log(f"   server runs under nsys (session {a.nsys_session})")
+
+    def _kernel_capture(self, a: EngineAdapter, level: Level, rep: int, warm: float, dur: float, d: Path,
+                        t0: float) -> "_Capture | None":
+        # One capture per level (first repeat): kernel mix does not change between repeats.
+        if rep != 1 or not a.nsys_session or not self._kernel_wanted(level.scenario.name, level.label):
+            return None
+        cap = self.c.gpu.capture_s
+        # Capture at the end of the warmup when it is long enough, so tracing overhead and the
+        # report flush stay out of the measurement window; otherwise at the start of the window.
+        margin = 8.0
+        if warm >= cap + margin + 2:
+            start, inside = warm - cap - margin, False
+        else:
+            start, inside = warm, True
+        cap = min(cap, dur)
+        return _Capture(a.nsys_session, d, t0, start, cap, inside, self.log)
+
+    def _metrics_wanted(self, scenario: str, level: str | None = None) -> bool:
+        g = self.c.gpu
+        if not g.metrics:
+            return False
+        if g.metric_scenarios and scenario not in g.metric_scenarios:
+            return False
+        return level is None or not g.metric_levels or level in g.metric_levels
+
+    def _start_metrics_session(self, s: Scenario) -> "_MetricsSession | None":
+        if not self._metrics_wanted(s.name):
+            return None
+        from infer_gpu import kernels
+        if not kernels.available():
+            self.log("   ! GPU metrics skipped: nsys not found in PATH")
+            return None
+        try:
+            return _MetricsSession(self.log)
+        except EngineError as e:
+            self.log(f"   ! GPU metrics skipped: {e}")
+            return None
+
+    def _metrics_capture(self, level: Level, rep: int, warm: float, dur: float, d: Path,
+                         t0: float) -> "_Capture | None":
+        ms = self._metrics_session
+        if rep != 1 or ms is None or not self._metrics_wanted(level.scenario.name, level.label):
+            return None
+        from infer_gpu import hwmetrics
+        g = self.c.gpu
+        # Inside the measurement window: hardware sampling barely perturbs the engine, which is not traced.
+        offset = min(2.0, dur * 0.1)
+        length = max(0.5, min(g.metrics_capture_s, dur - offset))
+        devices = ",".join(str(x) for x in g.gpus) if g.gpus else "all"
+        return _Capture(ms.session, d, t0, warm + offset, length, True, self.log, name="gpu_metrics",
+                        extra=hwmetrics.start_args(devices, g.metrics_hz, g.metrics_set))
 
     # ----------------------------------------------------------------- check
     def check(self) -> bool:
@@ -315,9 +409,96 @@ class Runner:
             "gpus": run(["nvidia-smi", "-L"]) if gpu.available() else None,
             "driver": run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"])
             if gpu.available() else None,
+            "gpu_devices": _gpu_devices(self.c.gpu.gpus),
             "campaign": dc.asdict(self.c),
         }
         (self.root / "manifest.json").write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")
+
+
+def _gpu_devices(gpus: list[int]) -> dict | None:
+    """NVML description of the GPUs (limits, clocks, peak bandwidth, GPM support), if available."""
+    try:
+        from infer_gpu.record import describe
+        return describe(gpus or None)
+    except Exception:  # noqa: BLE001 - no NVML, no pynvml: the manifest simply lacks it
+        return None
+
+
+class _Capture:
+    """`nsys start` / `nsys stop` on timers relative to the level start."""
+
+    def __init__(self, session: str, d: Path, t0: float, start_s: float, length_s: float, inside: bool, log,
+                 name: str = "kernels", extra: list[str] | None = None):
+        from infer_gpu import kernels
+        self.k, self.session, self.d, self.t0, self.log = kernels, session, d, t0, log
+        self.name, self.extra = name, extra
+        self.info: dict[str, Any] = {"session": session, "file": f"{name}.nsys-rep", "planned_start_s": start_s,
+                                     "planned_length_s": length_s, "overlaps_window": inside}
+        self.started = self.stopped = False
+        self.lock = threading.Lock()
+        delay = max(0.0, t0 + start_s - time.perf_counter())
+        self.t_start = threading.Timer(delay, self._start)
+        self.t_stop = threading.Timer(delay + length_s, self._stop)
+        self.t_start.daemon = self.t_stop.daemon = True
+        self.t_start.start()
+        self.t_stop.start()
+
+    def _start(self):
+        with self.lock:
+            t_call = time.perf_counter()
+            p = self.k.start(self.session, self.d / self.name, self.extra)
+            # Collection begins somewhere during the call: its midpoint, give or take half its length.
+            self.info["start_s"] = (t_call + time.perf_counter()) / 2 - self.t0
+            self.info["start_uncertainty_s"] = (time.perf_counter() - t_call) / 2
+            self.started = p.returncode == 0
+            if not self.started:
+                self.info["error"] = (p.stderr or p.stdout)[-500:]
+
+    def _stop(self):
+        with self.lock:
+            if not self.started or self.stopped:
+                return
+            self.info["stop_s"] = time.perf_counter() - self.t0
+            p = self.k.stop(self.session)
+            self.stopped = True
+            if p.returncode != 0:
+                self.info["error"] = (p.stderr or p.stdout)[-500:]
+
+    def finish(self):
+        self.t_start.cancel()
+        self.t_start.join()
+        self.t_stop.cancel()
+        self._stop()
+        if "start_s" in self.info and "stop_s" in self.info:
+            self.info["capture_s"] = self.info["stop_s"] - self.info["start_s"]
+        (self.d / f"{self.name}.json").write_text(json.dumps(self.info, indent=2), encoding="utf-8")
+        if self.info.get("error"):
+            self.log(f"   ! {self.name} capture: {self.info['error'].strip()[:200]}")
+
+
+class _MetricsSession:
+    """An nsys session on an idle `sleep`, used only to sample GPU Metrics system-wide."""
+
+    def __init__(self, log):
+        from infer_gpu import hwmetrics, kernels
+        self.k = kernels
+        self.session = f"infer-eval-gm-{uuid.uuid4().hex[:8]}"
+        self.proc = subprocess.Popen(hwmetrics.launch_argv(self.session), stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        time.sleep(1.0)  # let nsys register the session
+        if self.proc.poll() is not None:
+            raise EngineError(f"nsys launch exited with code {self.proc.returncode}")
+        log(f"   GPU metrics session {self.session}")
+
+    def close(self):
+        self.k.shutdown(self.session)
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
 
 
 async def _single(spec: LoadSpec) -> Record:

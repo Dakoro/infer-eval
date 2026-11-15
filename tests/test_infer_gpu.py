@@ -1,0 +1,315 @@
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+
+import pytest
+
+from infer_gpu import hwmetrics, kernels, ncu
+from infer_gpu.analysis import Phases, analyze, bits_per_weight, model_info, window_stats
+from infer_gpu.report import build
+from infer_gpu.trace import Trace, TraceSet, load_infer_gpu, load_nvidia_smi
+from infer_eval.config import load_campaign
+from infer_eval.runner import Runner
+
+HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))
+FAKE_NVML = HERE / "fake_nvml"
+MOCK = HERE / "mock_engine.py"
+
+
+@pytest.fixture
+def fake_nvml(monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", f"{FAKE_NVML}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
+    monkeypatch.setenv("FAKE_NVML_GPM", "1")
+
+
+# ------------------------------------------------------------------ recorder
+def test_recorder_writes_aligned_trace(tmp_path, fake_nvml):
+    out = tmp_path / "gpu_trace.csv"
+    before = time.perf_counter()
+    p = subprocess.run([sys.executable, "-m", "infer_gpu", "record", "-o", str(out), "--hz", "50",
+                        "--duration", "1.5"], capture_output=True, text=True, timeout=30)
+    after = time.perf_counter()
+    assert p.returncode == 0, p.stderr
+    ts = load_infer_gpu(out)
+    tr = ts.traces[0]
+    assert 60 <= len(tr.t) <= 80
+    # Same clock as this process: every sample falls between our two readings.
+    assert before <= tr.t[0] and tr.t[-1] <= after
+    assert tr.has("power_w") and tr.has("energy_j") and tr.has("gpm_tensor") and tr.has("clk_reasons")
+    assert ts.meta["hz_achieved"] > 40
+    assert ts.meta["devices"][0]["peak_mem_bw_gbs_est"] == pytest.approx(1008, rel=0.01)
+
+
+def test_recorder_without_nvml_exits_3(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))  # an empty dir: no fake, real pynvml has no driver here
+    (tmp_path / "pynvml.py").write_text("def nvmlInit():\n    raise OSError('no driver')\n")
+    p = subprocess.run([sys.executable, "-m", "infer_gpu", "record", "-o", str(tmp_path / "t.csv"),
+                        "--duration", "1"], capture_output=True, text=True, timeout=30)
+    assert p.returncode == 3
+    assert not (tmp_path / "t.meta.json").exists()
+
+
+# ------------------------------------------------------------------ analysis
+def _trace(n=200, hz=20.0, util=None) -> Trace:
+    t = [100 + i / hz for i in range(n)]
+    return Trace(0, t, {
+        "power_w": [200.0] * n,
+        "energy_j": [1000 + 200 * (x - 100) for x in t],
+        "util_pct": util or [90.0] * n,
+        "sm_mhz": [2000.0] * n,
+        "temp_c": [60 + (x - 100) / 6 for x in t],  # +10 °C/min
+        "clk_reasons": [4.0 if i % 2 else 0.0 for i in range(n)],
+    })
+
+
+def test_window_stats_energy_throttle_and_slope():
+    st = window_stats(_trace(), 101, 109, {"max_sm_mhz": 2500, "power_limit_w": 250})
+    assert st["energy_j"] == pytest.approx(1600, rel=0.01)
+    assert st["thr_sw_power_cap"] == pytest.approx(0.5, abs=0.02)
+    assert st["temp_slope_c_per_min"] == pytest.approx(10, rel=0.01)
+    assert st["sm_clock_ratio"] == pytest.approx(0.8)
+    assert st["power_ratio"] == pytest.approx(0.8)
+
+
+def test_inconsistent_energy_counter_and_slow_refresh():
+    # Laptop case: power refreshed every 0.5 s, energy counter running 4x too fast.
+    n = 400
+    t = [i / 20 for i in range(n)]
+    tr = Trace(0, t, {"power_w": [50.0 + (i // 10) % 2 for i in range(n)],
+                      "energy_j": [200.0 * x for x in t], "util_pct": [90.0 + (i // 10) % 2 for i in range(n)]})
+    st = window_stats(tr, 0, 20, {})
+    assert st["energy_source"].startswith("power integral") and st["energy_j"] == pytest.approx(50.5 * 20, rel=0.02)
+    assert st["energy_counter_ratio"] == pytest.approx(4, rel=0.05)
+    assert st["power_w_refresh_s"] == pytest.approx(0.5)
+    from infer_gpu.analysis import findings
+    f = findings(st, {}, "infer-gpu")
+    assert any("energy counter runs 4.0x" in x for x in f) and any("every 0.5 s" in x for x in f)
+
+
+def test_phases_and_idle_in_flight():
+    # One request: waits 0-1 s (prefill), decodes 1-5 s; nothing after. GPU idle between 3 and 4 s.
+    recs = [{"t_send": 0.0, "t_first": 1.0, "t_end": 5.0, "status": "ok"}]
+    ph = Phases.from_records(recs)
+    assert ph.at(0.5) == (1, 0) and ph.at(2) == (0, 1) and ph.at(6) == (0, 0)
+    util = [0.0 if 3 <= i / 20 < 4 else 95.0 for i in range(200)]
+    tr = _trace(util=util)
+    tr.t = [100 + i / 20 for i in range(200)]
+    ts = TraceSet({0: tr}, {"devices": [{"index": 0, "max_sm_mhz": 2500, "power_limit_w": 300}]}, "infer-gpu")
+    summ = {"warmup_s": 0.0, "duration_s": 8.0, "t0_perf": 100.0, "kind": "decode", "concurrency": 1,
+            "system_out_tok_s": 100.0, "tpot_ms_p50": 10.0}
+    info = {"weights_bytes": 8e9, "params_b": 8}
+    a = analyze(ts, summ, recs, info, peak_bw_gbs=1000)
+    assert a["ph_prefill_share"] == pytest.approx(1 / 8, abs=0.02)
+    assert a["ph_decode_share"] == pytest.approx(4 / 8, abs=0.02)
+    assert a["idle_in_flight"] == pytest.approx(1 / 5, abs=0.02)
+    # 8 GB per step, 100 steps/s -> 800 GB/s, 80 % of a 1000 GB/s GPU.
+    assert a["mbu"] == pytest.approx(0.8)
+    assert a["j_per_out_tok"] == pytest.approx(200 * 8 / 800, rel=0.02)
+    assert any("Power-capped" in f for f in a["findings"])
+    assert any("still rising" in f for f in a["findings"])
+    assert any("roofline" in f for f in a["findings"])
+
+
+def test_model_info_from_gguf_file(tmp_path):
+    f = tmp_path / "m.gguf"
+    f.write_bytes(b"\0" * 1234)
+    man = {"campaign": {"models": [{"name": "m", "params_b": 8, "artifacts": {
+        "llamacpp": {"path": str(f), "precision": "q4_k_m"}, "vllm": {"path": "org/none", "precision": "bf16"}}}]}}
+    assert model_info(man, "m", "llamacpp")["weights_bytes"] == 1234
+    assert model_info(man, "m", "vllm")["weights_bytes"] == pytest.approx(16e9)
+    assert bits_per_weight("Q8_0") == 8.5 and bits_per_weight("awq") == 4.25 and bits_per_weight("xyz") is None
+
+
+def test_legacy_nvidia_smi_csv(tmp_path):
+    p = tmp_path / "gpu.csv"
+    p.write_text(textwrap.dedent("""\
+        timestamp, utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W], clocks.sm [MHz], clocks_event_reasons.active
+        2026/11/15 14:00:00.000, 90, 1000, 60, 200.5, 2000, 0x0000000000000004
+        2026/11/15 14:00:01.000, 95, 1000, 61, 210.5, 2010, 0x0000000000000000
+        """))
+    ts = load_nvidia_smi(p)
+    tr = ts.traces[0]
+    assert tr.t == [0.0, 1.0] and tr.cols["power_w"] == [200.5, 210.5] and tr.cols["clk_reasons"] == [4.0, 0.0]
+    assert ts.aligned is False
+
+
+# ------------------------------------------------------------------- kernels
+def test_kernel_categories_and_stats_parsing():
+    sys.path.insert(0, str(HERE))
+    import fake_nsys
+    rows = kernels.parse_stats_csv(fake_nsys.KERN)
+    mem = kernels.parse_stats_csv(fake_nsys.MEM)
+    assert len(rows) == 6 and mem[0]["name"].startswith("[CUDA memcpy")
+    b = kernels.breakdown(rows, mem, wall_s=2.0)
+    cats = b["categories"]
+    assert cats["gemm"]["share"] == pytest.approx(550 / 1010, rel=1e-3)
+    assert {"attention", "norm", "rope", "quantization", "elementwise", "memcpy"} <= set(cats)
+    assert b["kernel_time_per_wall"] == pytest.approx(1.01 / 2)
+    for name, cat in [("fmha_cutlassF_bf16_aligned_64x128", "attention"),
+                      ("nvjet_tst_128x64_64x8_2x1_v_bz_TNT", "gemm"),
+                      ("void vllm::cross_device_reduce_1stage<__nv_bfloat16, 2>", "communication"),
+                      ("BatchDecodeWithPagedKVCacheKernel", "attention"),
+                      ("void vllm::act_and_mul_kernel<silu>", "activation"),
+                      ("sm90_xmma_gemm_bf16bf16_bf16f32", "gemm"),
+                      ("void at::native::vectorized_elementwise_kernel<4, ...>", "elementwise")]:
+        assert kernels.category(name) == cat, name
+
+
+# --------------------------------------------------------- hardware counters
+def test_gpu_metrics_sqlite_summary(tmp_path):
+    import fake_nsys
+    db = tmp_path / "m.sqlite"
+    fake_nsys.write_sqlite(db, True)
+    s = hwmetrics.summarize_sqlite(db, bin_ms=100)
+    std = s["std"]
+    assert std["sm_active"] == pytest.approx(90 * 0.9)
+    assert std["tensor_active"] == 12 and std["dram_total"] == 75 and std["gr_active"] == 95
+    assert std["warps_in_flight"] == 30 and std["gpc_mhz"] == pytest.approx(1305)
+    assert s["sm_idle_share"] == pytest.approx(0.1)
+    assert s["duration_s"] == pytest.approx(1.999, abs=0.01) and s["hz"] == pytest.approx(1000, rel=0.01)
+    assert len(s["timeline"]["sm_active"]) == 20
+    f = hwmetrics.findings(s, "decode")
+    assert any("Memory-bound (hardware counters)" in x for x in f)
+    empty = tmp_path / "e.sqlite"
+    fake_nsys.write_sqlite(empty, False)
+    assert "error" in hwmetrics.summarize_sqlite(empty)
+
+
+def test_metric_name_matching():
+    for name, key in [("SMs Active [Throughput %]", "sm_active"), ("SM Active", "sm_active"),
+                      ("Tensor Active [Throughput %]", "tensor_active"), ("DRAM Read Bandwidth", "dram_read"),
+                      ("Compute Warps in Flight [Throughput %]", "warps_in_flight"), ("GR Active", "gr_active"),
+                      ("Unallocated Warps in Active SMs [Throughput %]", "unallocated_warps"),
+                      ("PCIe TX Throughput [Throughput %]", "pcie_tx"),
+                      ("Pixel Warps in Flight [Throughput %]", "pixel_warps"),
+                      ("GR Active [Cycles Active]", None), ("Compute Warps in Flight [Avg]", None),
+                      ("PCIe Write Requests to BAR1 [Requests]", None)]:
+        assert hwmetrics.key_of(name) == key, name
+    assert hwmetrics.clock_key("GPC Clock Frequency [MHz]") == "gpc_mhz"
+    assert hwmetrics.to_mhz(405452483.0) == pytest.approx(405.45, rel=1e-3)
+
+
+def test_idle_capture_is_reported_as_idle():
+    # Figures of a real capture taken while no inference ran (RTX 4070 Laptop driving the display).
+    s = {"std": {"sm_active": 2.9, "tensor_active": 0.0, "dram_total": 11.5, "warps_in_flight": 0.0,
+                 "pixel_warps": 2.2, "vertex_warps": 0.0}, "sm_idle_share": 0.97}
+    f = hwmetrics.findings(s, None)
+    assert len(f) == 1 and "No compute work" in f[0] and "display" in f[0]
+
+
+def test_ncu_raw_parsing_and_verdicts():
+    import fake_ncu
+    launches = ncu.parse_raw(fake_ncu.RAW)
+    assert len(launches) == 4
+    assert launches[0]["duration_us"] == pytest.approx(40)  # 40,000 ns
+    rows = {r["name"]: r for r in ncu.summarize(launches)}
+    gemv = rows["mul_mat_vec_q"]
+    assert gemv["launches"] == 2 and gemv["share"] == pytest.approx(0.8)
+    assert gemv["dram_pct"] == pytest.approx(87.1) and gemv["bound"] == "memory-bound"
+    assert gemv["category"] == "gemm"
+    assert rows["ampere_bf16_s16816gemm"]["bound"] == "compute-bound"
+    assert rows["ampere_bf16_s16816gemm"]["tensor_pct"] == 72
+    assert rows["flash_attn_ext_f16"]["bound"] == "latency-bound"
+    argv = ncu.run_argv(Path("o"), ["llama-batched-bench", "-m", "x"], skip=100, count=5)
+    assert argv[:3] == ["ncu", "--target-processes", "all"] and "regex:" in argv[argv.index("--kernel-name") + 1]
+    assert argv[-3:] == ["llama-batched-bench", "-m", "x"]
+
+
+# ---------------------------------------------------------------- end to end
+def test_campaign_with_fake_gpu_and_nsys(tmp_path, fake_nvml, monkeypatch, capsys):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    server = bindir / "llama-server"
+    server.write_text(f"#!/bin/sh\nexec {sys.executable} {MOCK} --flavor llamacpp \"$@\"\n")
+    nsys = bindir / "nsys"
+    nsys.write_text(f"#!/bin/sh\nexec {sys.executable} {HERE / 'fake_nsys.py'} \"$@\"\n")
+    ncu_bin = bindir / "ncu"
+    ncu_bin.write_text(f"#!/bin/sh\nexec {sys.executable} {HERE / 'fake_ncu.py'} \"$@\"\n")
+    for f in (server, nsys, ncu_bin):
+        f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_NSYS_STATE", str(tmp_path / "nsys-state"))
+    model = tmp_path / "m.gguf"
+    model.write_bytes(b"\0" * 4096)
+
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    camp = tmp_path / "c.yaml"
+    camp.write_text(textwrap.dedent(f"""\
+        campaign: gpu-e2e
+        machine: test
+        output_dir: results
+        prompt_pool: 16
+        measurement: {{warmup_s: 0.5, duration_s: 2.5, repeats: 1, drain_s: 5, request_timeout_s: 30}}
+        slo: {{ttft_ms: 200, itl_ms: 20}}
+        gpu: {{hz: 50, kernels: {{scenarios: [decode], capture_s: 1}}, metrics: {{capture_s: 1, hz: 1000}}}}
+        models:
+          demo:
+            params_b: 1
+            artifacts: {{llamacpp: {{path: '{model}', precision: q8_0}}}}
+        engines:
+          llamacpp: {{mode: launch, port: {port}, binary: '{bindir}', startup_timeout_s: 20}}
+        scenarios:
+          - {{name: prefill, kind: prefill, prompt_tokens: [64]}}
+          - {{name: decode, kind: decode, output_tokens: [32], concurrency: [1, 4]}}
+        """))
+    c = load_campaign(camp)
+    assert c.gpu.hz == 50 and c.gpu.kernels and c.gpu.kernel_scenarios == ["decode"]
+    assert c.gpu.metrics and c.gpu.metrics_hz == 1000
+    r = Runner(c, log=lambda m: None)
+    # The mock's vocabulary lives in the server process, which restarts between scenarios:
+    # tokenize on the client side instead (real engines have a fixed vocabulary).
+    from test_infer_eval import WS
+    from infer_eval.prompts import PromptPool
+    monkeypatch.setattr(r, "_pool", lambda a: r._pools.setdefault(
+        (a.model.name, a.spec.name), PromptPool(WS(), " ".join(f"w{i}" for i in range(20000)))))
+    root = r.run()
+
+    sums = {p.parent.relative_to(root).as_posix(): json.loads(p.read_text()) for p in root.rglob("summary.json")}
+    assert len(sums) == 3
+    for d, s in sums.items():
+        assert s["t0_perf"] > 0 and s["gpu_trace"] == "gpu_trace.csv", d
+        assert s["gpu_energy_j"] > 0 and s["gpu_j_per_out_tok"] > 0, d
+        assert (root / d / "gpu_trace.csv").exists()
+    # The server ran under nsys for the decode scenario only, and each decode level was captured.
+    calls = (tmp_path / "nsys-state" / "calls.log").read_text().splitlines()
+    # One traced server (decode only), one idle metrics session per scenario.
+    assert sum(1 for c in calls if c.startswith("launch") and "--trace=none" not in c) == 1
+    assert sum(1 for c in calls if c.startswith("launch") and "--trace=none" in c) == 2
+    starts = [c for c in calls if c.startswith("start")]
+    assert sum(1 for c in starts if "--gpu-metrics-devices=all" in c and "--gpu-metrics-frequency=1000" in c) == 3
+    assert sum(1 for c in starts if "gpu-metrics" not in c) == 2
+    gm = json.loads(next((root / "demo" / "llamacpp" / "prefill").rglob("gpu_metrics.json")).read_text())
+    assert gm["overlaps_window"] is True and gm["start_s"] >= 0.5 and "error" not in gm
+    kj = json.loads(next((root / "demo" / "llamacpp" / "decode").rglob("kernels.json")).read_text())
+    assert kj["overlaps_window"] is True and "error" not in kj and kj["capture_s"] > 0.5
+    assert not list((root / "demo" / "llamacpp" / "prefill").rglob("kernels.json"))
+
+    from infer_gpu.cli import main as gpu_main
+    assert gpu_main(["ncu", "run", "-o", str(root / "ncu" / "decode-gemv"), "--skip", "10", "--",
+                     "llama-batched-bench", "-m", str(model)]) == 0
+    capsys.readouterr()
+    assert gpu_main(["counters", "-d", "1", "-o", str(tmp_path / "cnt")]) == 0  # despite nsys exit code 143
+    assert "SMs Active" in capsys.readouterr().out
+    out = build(root, with_plots=True, log=lambda m: None)
+    md = out.read_text()
+    assert "GPU behaviour" in md and "Fake RTX 4090" in md
+    assert "Where GPU time goes" in md and "gemm" in md
+    assert "Diagnosis" in md
+    assert "Hardware units** (Nsight Systems GPU Metrics" in md and "Memory-bound (hardware counters)" in md
+    assert "Hardware units per kernel (Nsight Compute)" in md and "memory-bound" in md
+    assert (root / "gpu_levels.csv").exists()
+    lv = (root / "gpu_levels.csv").read_text()
+    assert "ph_decode_share" in lv and "mbu" in lv and "hw_sm_active" in lv
+    assert len(list((root / "gpu_plots").glob("*.png"))) == 3

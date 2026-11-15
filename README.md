@@ -10,6 +10,7 @@ Prototype du jalon 1 du document de conception *infer-eval — conception d'un b
 cd infer-eval
 uv sync                 # httpx + pyyaml
 uv sync --extra hf      # en plus : tokenizers Hugging Face (tokenizer: hf:<repo>)
+uv sync --extra gpu --extra plot   # infer-gpu : enregistreur NVML et graphiques du rapport GPU
 uv run infer-eval --help
 ```
 
@@ -62,10 +63,101 @@ results/<campagne>/
   report.md                tableaux par modèle × moteur × scénario, capacité dans le SLO
   <modèle>/<moteur>/<scénario>/
     server.log
-    <palier>/r<n>/requests.jsonl, summary.json, gpu.csv, server_metrics_{before,after}.prom
+    <palier>/r<n>/requests.jsonl, summary.json, server_metrics_{before,after}.prom,
+                 gpu_trace.csv + gpu_trace.meta.json (infer-gpu) ou gpu.csv (nvidia-smi, 1 Hz),
+                 kernels.json + kernels.nsys-rep (capture Nsight, si activée)
+  gpu-report.md, gpu_levels.csv, gpu_runs.csv, gpu_plots/   (infer-gpu report)
 ```
 
 Une requête respecte le SLO si son TTFT **et** son délai moyen entre tokens tiennent les cibles. Un palier dont les sorties sont plus courtes que `max_tokens` est signalé : le moteur a ignoré `ignore_eos` ou `max_tokens`, et les chiffres ne sont pas comparables.
+
+## infer-gpu : comportement du GPU pendant l'inférence
+
+`infer-gpu` est livré dans le même dépôt (paquet `src/infer_gpu`, sans dépendance vers `infer_eval`). Il répond à la question que les latences seules ne tranchent pas : **pourquoi** un palier donne ces chiffres (limite de puissance, thermique, bande passante mémoire, GPU inactif faute de travail, etc.).
+
+```bash
+uv run infer-gpu info                                  # GPU, limites, bande passante crête estimée, métriques disponibles (GPM ?)
+uv run infer-gpu record -o trace.csv --hz 20 --duration 300        # enregistrement autonome (ex. trafic réel sur un vLLM de prod)
+uv run infer-gpu record -o trace.csv -- vllm bench latency ...     # ou autour d'une commande
+uv run infer-gpu analyze trace.csv --from 60 --plot trace.png      # fenêtre, diagnostic, chronogramme
+uv run infer-gpu report results/l1-bonsai [--peak-bw-gbs 273] [--peak-tflops 165]   # rapport de campagne
+uv run infer-gpu kernels results/.../kernels.nsys-rep              # temps GPU par catégorie de kernel
+uv run infer-gpu counters -d 10 -o gm                              # compteurs matériels (SM, tensor, DRAM) pendant 10 s, sur tout le système
+uv run infer-gpu metrics rapport.nsys-rep                          # mêmes chiffres depuis n'importe quel rapport nsys avec GPU Metrics
+uv run infer-gpu ncu run -o results/<c>/ncu/decode --skip 2000 --count 30 -- <commande>   # unités matérielles par kernel
+uv run infer-gpu ncu show results/<c>/ncu/decode.ncu-rep
+```
+
+### Intégration à infer-eval
+
+Avec l'extra `gpu` installé, chaque palier lance l'enregistreur NVML **dans un processus séparé** (pour ne pas disputer le GIL au client de charge) à `gpu.hz` Hz. Les échantillons et les requêtes partagent la même horloge (`perf_counter`, soit `CLOCK_MONOTONIC` sous Linux) : `summary.json` contient `t0_perf`, et chaque échantillon GPU se place exactement sur la chronologie des requêtes. Sans NVML, infer-eval retombe sur `nvidia-smi` à 1 Hz comme avant. `infer-gpu report` lit aussi les anciens `gpu.csv`, avec un alignement approximatif (±1 s).
+
+```yaml
+gpu:
+  hz: 20            # 20-50 Hz suffisent ; NVML moyenne l'utilisation sur 1/6 s à 1 s
+  gpus: [0]         # indices NVML (défaut : tous)
+  kernels:          # optionnel : capture Nsight Systems (moteurs lancés en local, pas en Docker)
+    scenarios: [prefill, decode]
+    levels: [P2048-O1-N1, P32-O512-N1, P32-O512-N16]   # défaut : tous les paliers des scénarios cités
+    capture_s: 5
+  metrics:          # optionnel : compteurs matériels Nsight Systems (GPU Metrics), tout moteur, Docker et attach compris
+    scenarios: [prefill, decode, sweep]
+    capture_s: 5    # dans la fenêtre de mesure, premier passage de chaque palier
+    hz: 10000
+    # set: ad10x    # jeu de métriques (nsys profile --gpu-metrics-set=help) ; défaut : le premier adapté au GPU
+```
+
+### Quelles parties du GPU travaillent : les compteurs matériels
+
+NVML dit *combien* le GPU travaille (puissance, horloges, taux d'occupation). Pour savoir *quelles unités* sont sollicitées, il faut les compteurs matériels, que seuls les outils Nsight lisent sur les GPU grand public et pro :
+
+| Source | Ce qu'elle donne | Coût | RTX 4070 (AD104) | RTX PRO 6000 (GB202) | DGX Spark (GB10) |
+| --- | --- | --- | --- | --- | --- |
+| NVML GPM (`gpm_*`) | SM, tensor, DRAM | nul | non (réservé Hopper+ datacenter) | à vérifier (`infer-gpu info`) | à vérifier |
+| Nsight Systems GPU Metrics (`gpu.metrics`, `infer-gpu counters`) | SM actifs, émission d'instructions, tensor actifs, DRAM lecture/écriture, warps en vol, PCIe, à ~10 kHz, sur tout le système | faible : le moteur n'est pas tracé | oui | oui | probable, à vérifier |
+| Nsight Compute (`infer-gpu ncu`) | par kernel : % du pic des SM, mémoire, DRAM, L2, tensor, occupation, verdict compute/memory/latency-bound | très élevé : rejoue chaque kernel | oui | oui | oui |
+
+Prérequis communs aux deux outils Nsight :
+- accès aux compteurs de performance : root, ou l'option du pilote `NVreg_RestrictProfilingToAdminUsers=0` ; sinon erreur `ERR_NVGPUCTRPERM` ;
+- aucun autre profileur ne doit les tenir : arrêter `dcgm-exporter` / le profilage DCGM pendant la campagne (« Already under profiling ») ;
+- `nsys profile --gpu-metrics-devices=help` liste les GPU pris en charge sur la machine.
+
+Les GPU Metrics sont capturés dans la fenêtre de mesure de chaque palier, via une session nsys dédiée qui n'exécute qu'un `sleep` : le moteur n'est pas instrumenté. Le début de la capture est placé sur la chronologie du palier au moment où `nsys start` rend la main (à quelques dixièmes de seconde près) ; le rapport donne donc les moyennes par palier et une courbe dans le chronogramme, pas d'attribution fine par phase.
+
+Nsight Compute ne doit jamais servir à mesurer des latences : il sérialise le GPU. On l'applique à un programme court et autonome, et on place le rapport dans `results/<campagne>/ncu/` pour que `infer-gpu report` l'ajoute. Exemples :
+
+```bash
+# décodage llama.cpp à 1 utilisateur : sauter le préremplissage et le début du décodage
+uv run infer-gpu ncu run -o results/l1-bonsai/ncu/decode-n1 --skip 2000 --count 30 -- \
+  ~/llama.cpp/build-cuda/bin/llama-batched-bench -m ~/models/Bonsai-8B.gguf -ngl 99 -c 4096 -npp 32 -ntg 256 -npl 1
+# préremplissage : un seul token généré
+uv run infer-gpu ncu run -o results/l1-bonsai/ncu/prefill-2048 --count 30 -- \
+  ~/llama.cpp/build-cuda/bin/llama-batched-bench -m ~/models/Bonsai-8B.gguf -ngl 99 -c 4096 -npp 2048 -ntg 1 -npl 1
+# vLLM
+uv run infer-gpu ncu run -o results/x/ncu/vllm-decode --skip 5000 --count 30 -- \
+  vllm bench latency --model Qwen/Qwen3-1.7B --input-len 32 --output-len 256 --batch-size 1 --num-iters 1
+```
+
+`--kernels` change la sélection (expression régulière sur le nom des kernels ; par défaut, GEMM et attention). `--skip` compte les lancements qui correspondent au filtre.
+
+### Ce que mesure le rapport (`gpu-report.md`)
+
+| Mesure | Source | Ce qu'elle dit |
+| --- | --- | --- |
+| Puissance, énergie, J/token, tok/s par W | NVML (puissance instantanée, compteur d'énergie) | coût énergétique de chaque palier ; effet du batching |
+| Horloge SM, part du temps bridé (`sw_power_cap`, thermique, `hw_slowdown`) | NVML clock-event reasons | si le débit est limité par la puissance ou le refroidissement, pas par les kernels |
+| Pente de température (°C/min) | NVML | si l'échauffement a atteint son régime pendant le warmup |
+| Phases : attente du 1er token / décodage seul | requêtes × échantillons alignés | puissance et activité du GPU pendant le préremplissage et le décodage |
+| GPU inactif avec des requêtes en vol | NVML ou GPM | temps passé hors GPU (HTTP, tokenisation, ordonnanceur, échantillonnage CPU) |
+| SM actifs, tensor cores, bande passante DRAM | GPM (Hopper et plus récents) | compute-bound ou memory-bound, mesuré et non déduit |
+| MBU (décodage), TFLOPS et MFU (préremplissage) | taille des poids × pas/s ; 2 × paramètres × tok/s | distance au plafond (roofline) : borne inférieure, cache KV exclu |
+| Temps GPU par catégorie (GEMM, attention, norm, communication...) | Nsight Systems (traces CUDA) | où part le temps, lancements/s, taille moyenne des kernels |
+| SM actifs, tensor actifs, DRAM, warps en vol, part des SM inactifs | Nsight Systems GPU Metrics | quelles unités travaillent, palier par palier ; compute- ou memory-bound mesuré |
+| % du pic par unité et par kernel, verdict | Nsight Compute | pourquoi un kernel donné va à cette vitesse |
+
+La taille des poids vient du fichier GGUF ou du cache Hugging Face s'ils sont sur la machine, sinon de `params_b` × précision. La bande passante crête est estimée par NVML (largeur de bus × horloge mémoire), ce qui est juste pour GDDR6/6X et HBM mais pas pour la mémoire unifiée LPDDR (DGX Spark/GB10) : passer alors `--peak-bw-gbs`.
+
+La capture Nsight se fait dans les dernières secondes du warmup quand il est assez long (`warmup_s ≥ capture_s + 10`), pour que l'écriture du rapport nsys ne tombe pas dans la fenêtre mesurée ; sinon elle a lieu dans la fenêtre et le rapport le signale. Le serveur tourne sous `nsys launch` pendant tout le scénario : pour mesurer ce surcoût, comparer avec une campagne sans `kernels`.
 
 ## Tests
 
@@ -73,10 +165,11 @@ Une requête respecte le SLO si son TTFT **et** son délai moyen entre tokens ti
 uv run pytest -q
 ```
 
-Les tests lancent un faux serveur (`tests/mock_engine.py`) qui imite les trois moteurs (endpoints, timings, métriques Prometheus), en mode `attach` et en mode `launch`.
+Les tests lancent un faux serveur (`tests/mock_engine.py`) qui imite les trois moteurs (endpoints, timings, métriques Prometheus), en mode `attach` et en mode `launch`. Ceux d'infer-gpu remplacent NVML par un GPU simulé (`tests/fake_nvml/pynvml.py`), `nsys` et `ncu` par de faux CLI (`tests/fake_nsys.py`, `tests/fake_ncu.py`) : ils vérifient l'enregistrement, l'alignement des horloges, l'analyse et le câblage de la capture, mais pas les valeurs d'un vrai GPU.
 
 ## Limites du prototype
 
 - Micro-banc natif pour llama.cpp seulement ; `sglang.bench_one_batch` et `vllm bench latency` viennent au jalon 3.
 - Les noms de commandes et d'options de vLLM et SGLang suivent leur documentation actuelle : vérifier avec `infer-eval check` sur la version épinglée.
 - Pas encore de rapport HTML ni de commande `compare` (jalon 5).
+- infer-gpu : les chemins GPM (`nvmlGpmMetricsGet`), Nsight Systems (traces et GPU Metrics) et Nsight Compute n'ont été exécutés que contre des simulateurs ; les noms de métriques GPU Metrics varient selon la version de nsys et la puce, ils sont reconnus par motifs (`infer-gpu metrics` affiche la correspondance) ; à valider avec `infer-gpu info` puis une courte campagne sur le GPU cible. En multi-GPU, les chronogrammes ne montrent que le premier GPU (les tableaux agrègent tous les GPU).

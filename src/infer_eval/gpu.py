@@ -1,11 +1,13 @@
-"""GPU telemetry with nvidia-smi: 1 Hz samples and the driver's throttling counters."""
+"""GPU telemetry: infer-gpu's NVML recorder when available, else nvidia-smi at 1 Hz."""
 
 from __future__ import annotations
 
 import csv
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -62,30 +64,96 @@ def wait_cool(target_c: float | None, timeout_s: float, log=print) -> None:
 
 
 class Sampler:
-    """Runs `nvidia-smi -l 1` into a CSV file for the duration of a level."""
+    """GPU samples for the duration of a level.
 
-    def __init__(self, path: Path):
-        self.path = path
+    Prefers infer-gpu's recorder (NVML at `hz`, in its own process, timestamps on the
+    same monotonic clock as the load client) and writes `gpu_trace.csv`. Falls back to
+    `nvidia-smi -l 1` into `gpu.csv` when NVML cannot be loaded.
+    """
+
+    def __init__(self, path: Path, opts=None, log=print):
+        self.path = path  # legacy gpu.csv
+        self.trace = path.with_name("gpu_trace.csv")
+        self.opts = opts
+        self.log = log
         self.proc = None
         self._f = None
+        self.mode: str | None = None
+
+    def _start_recorder(self) -> bool:
+        o = self.opts
+        argv = [sys.executable, "-m", "infer_gpu", "record", "-o", str(self.trace)]
+        if o is not None:
+            argv += ["--hz", str(o.hz)]
+            if o.gpus:
+                argv += ["--gpus", ",".join(str(g) for g in o.gpus)]
+            if not o.gpm:
+                argv.append("--no-gpm")
+            if not o.pcie:
+                argv.append("--no-pcie")
+        meta = self.trace.with_name(self.trace.stem + ".meta.json")
+        meta.unlink(missing_ok=True)  # left by an interrupted run: it would signal readiness too early
+        self._f = open(self.trace.with_name("gpu_recorder.log"), "w", encoding="utf-8")
+        self.proc = subprocess.Popen(argv, stdout=self._f, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if meta.exists():  # written once NVML is up, before the first sample
+                return True
+            if self.proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            self.proc.wait()
+        self.proc = None
+        self._f.close()
+        self._f = None
+        for p in (self.trace, meta):
+            p.unlink(missing_ok=True)
+        return False
 
     def __enter__(self):
-        if available():
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if _recorder_importable() and self._start_recorder():
+            self.mode = "infer-gpu"
+        elif available():
             self._f = open(self.path, "w", encoding="utf-8")
             self.proc = subprocess.Popen(
                 ["nvidia-smi", f"--query-gpu={QUERY}", "--format=csv,nounits", "-l", "1"],
                 stdout=self._f, stderr=subprocess.DEVNULL)
+            self.mode = "nvidia-smi"
         return self
 
     def __exit__(self, *exc):
         if self.proc:
-            self.proc.terminate()
-            self.proc.wait()
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
         if self._f:
             self._f.close()
 
-    def summary(self) -> dict:
+    def summary(self, t0: float | None = None, warmup_s: float = 0.0, duration_s: float | None = None) -> dict:
+        """Figures for summary.json, over the measurement window when it is known."""
+        if self.mode == "infer-gpu" and self.trace.exists():
+            from infer_gpu.analysis import aggregate_gpus, window_stats
+            from infer_gpu.trace import load_infer_gpu
+            ts = load_infer_gpu(self.trace)
+            if not ts.traces:
+                return {}
+            lo = (t0 or 0.0) + warmup_s
+            hi = lo + duration_s if duration_s is not None else float("inf")
+            a = aggregate_gpus([window_stats(tr, lo, hi, ts.device(g)) for g, tr in sorted(ts.traces.items())])
+            keys = {"power_w_mean": "gpu_power_w_mean", "temp_c_max": "gpu_temp_c_max",
+                    "temp_c_end": "gpu_temp_c_end", "util_pct_mean": "gpu_util_pct_mean",
+                    "energy_j": "gpu_energy_j", "sm_mhz_mean": "gpu_sm_mhz_mean",
+                    "mem_used_mib_max": "gpu_mem_used_mib_max", "thr_sw_power_cap": "gpu_power_capped_share",
+                    "gpm_tensor_mean": "gpu_tensor_pct_mean", "gpm_dram_bw_mean": "gpu_dram_bw_pct_mean"}
+            out = {new: a[old] for old, new in keys.items() if a.get(old) is not None}
+            out["gpu_trace"] = "gpu_trace.csv"
+            return out
         if not self.path.exists():
             return {}
         power, temp, util = [], [], []
@@ -107,3 +175,11 @@ class Sampler:
             "gpu_temp_c_end": temp[-1],
             "gpu_util_pct_mean": sum(util) / len(util),
         }
+
+
+def _recorder_importable() -> bool:
+    try:
+        import importlib.util
+        return importlib.util.find_spec("infer_gpu") is not None and importlib.util.find_spec("pynvml") is not None
+    except Exception:  # noqa: BLE001
+        return False

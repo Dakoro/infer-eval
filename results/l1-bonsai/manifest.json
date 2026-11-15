@@ -1,0 +1,188 @@
+{
+  "tool": "infer-eval",
+  "version": "0.1.0",
+  "written": "2026-11-15T13:26:21",
+  "host": "Argus",
+  "platform": "Linux-7.0.0-43-generic-x86_64-inconnu-with-glibc2.43",
+  "gpus": "GPU 0: NVIDIA GeForce RTX 4070 Laptop GPU (UUID: GPU-64098748-14a6-e1fe-69b8-45fb33e1aa14)",
+  "driver": "595.99.02",
+  "campaign": {
+    "name": "l1-bonsai",
+    "machine": "L1",
+    "models": [
+      {
+        "name": "bonsai-8b",
+        "tokenizer": "server",
+        "context": 65536,
+        "family": "qwen3",
+        "params_b": 8.19,
+        "artifacts": {
+          "llamacpp": {
+            "path": "~/projects/test-inference/bonsai-lab/models/Bonsai-8B.gguf",
+            "precision": "q1_0",
+            "binary": "/home/dakoro/projects/test-inference/bonsai-lab/llama.cpp/build-cuda/bin",
+            "extra_args": []
+          }
+        }
+      }
+    ],
+    "engines": [
+      {
+        "name": "llamacpp",
+        "mode": "launch",
+        "url": null,
+        "port": 8080,
+        "image": null,
+        "binary": null,
+        "extra_args": [],
+        "extra_body": {},
+        "env": {},
+        "ctx_per_slot": 1024,
+        "slots": null,
+        "startup_timeout_s": 900.0
+      }
+    ],
+    "scenarios": [
+      {
+        "name": "native",
+        "kind": "native",
+        "prompt_tokens": [
+          512
+        ],
+        "output_tokens": [
+          128
+        ],
+        "concurrency": [],
+        "rates": [],
+        "batch": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          32
+        ],
+        "warmup_s": null,
+        "duration_s": null,
+        "repeats": null,
+        "slots": null
+      },
+      {
+        "name": "prefill",
+        "kind": "prefill",
+        "prompt_tokens": [
+          128,
+          512,
+          2048,
+          8192
+        ],
+        "output_tokens": [
+          1
+        ],
+        "concurrency": [
+          1
+        ],
+        "rates": [],
+        "batch": [],
+        "warmup_s": 20,
+        "duration_s": 60,
+        "repeats": 1,
+        "slots": null
+      },
+      {
+        "name": "decode",
+        "kind": "decode",
+        "prompt_tokens": [
+          32
+        ],
+        "output_tokens": [
+          512
+        ],
+        "concurrency": [
+          1,
+          4,
+          16
+        ],
+        "rates": [],
+        "batch": [],
+        "warmup_s": null,
+        "duration_s": null,
+        "repeats": null,
+        "slots": null
+      },
+      {
+        "name": "sweep",
+        "kind": "closed",
+        "prompt_tokens": [
+          512
+        ],
+        "output_tokens": [
+          128
+        ],
+        "concurrency": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          32
+        ],
+        "rates": [],
+        "batch": [],
+        "warmup_s": null,
+        "duration_s": null,
+        "repeats": null,
+        "slots": null
+      },
+      {
+        "name": "poisson",
+        "kind": "open",
+        "prompt_tokens": [
+          512
+        ],
+        "output_tokens": [
+          128
+        ],
+        "concurrency": [],
+        "rates": [
+          0.3,
+          0.4,
+          0.5,
+          0.6,
+          0.7,
+          0.8,
+          1.0,
+          1.2,
+          1.5,
+          2.0
+        ],
+        "batch": [],
+        "warmup_s": null,
+        "duration_s": null,
+        "repeats": 1,
+        "slots": 32
+      }
+    ],
+    "measurement": {
+      "warmup_s": 120,
+      "duration_s": 120,
+      "repeats": 3,
+      "cool_below_c": 65,
+      "cool_timeout_s": 600,
+      "drain_s": 60.0,
+      "request_timeout_s": 600.0
+    },
+    "slo": {
+      "ttft_ms": 1000,
+      "itl_ms": 50,
+      "attainment": 0.95
+    },
+    "corpus": "/home/dakoro/projects/infer-eval/book.txt",
+    "api": "completions",
+    "temperature": 0.0,
+    "seed": 42,
+    "prompt_pool": 256,
+    "output_dir": "/home/dakoro/projects/infer-eval/results",
+    "source_path": "/home/dakoro/projects/infer-eval/examples/l1-bonsai.yaml"
+  }
+}

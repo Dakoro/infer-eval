@@ -20,6 +20,12 @@ measurement:
 
 slo: {ttft_ms: 1000, itl_ms: 50, attainment: 0.95}
 
+# GPU recording with infer-gpu (uv sync --extra gpu); kernel capture needs nsys in PATH.
+gpu:
+  hz: 20
+  kernels: {scenarios: [prefill, decode], capture_s: 5}
+  metrics: {scenarios: [prefill, decode, sweep], capture_s: 5}   # hardware counters (SM, tensor, DRAM)
+
 scenarios:
   - {name: native,  kind: native,  prompt_tokens: 512, output_tokens: 128, batch: [1, 2, 4, 8, 16, 32]}
   - {name: prefill, kind: prefill, prompt_tokens: [128, 512, 2048, 8192], warmup_s: 20, duration_s: 60, repeats: 1}

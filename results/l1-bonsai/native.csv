@@ -1,0 +1,7 @@
+model,engine,precision,prompt_tokens,output_tokens,batch,s_pp_tok_s,s_tg_tok_s,t_pp_s,t_tg_s
+bonsai-8b,llamacpp,q1_0,512,128,1,2609.17,164.91,0.196,0.776
+bonsai-8b,llamacpp,q1_0,512,128,2,3270.43,252.9,0.313,1.012
+bonsai-8b,llamacpp,q1_0,512,128,4,3321.02,315.16,0.617,1.625
+bonsai-8b,llamacpp,q1_0,512,128,8,3336.09,382.72,1.228,2.676
+bonsai-8b,llamacpp,q1_0,512,128,16,3342.68,713.89,2.451,2.869
+bonsai-8b,llamacpp,q1_0,512,128,32,3297.91,881.46,4.968,4.647

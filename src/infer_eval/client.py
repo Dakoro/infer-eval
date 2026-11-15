@@ -140,9 +140,10 @@ def _client(spec: LoadSpec, concurrency: int) -> httpx.AsyncClient:
     )
 
 
-async def closed_loop(spec: LoadSpec, concurrency: int) -> list[Record]:
+async def closed_loop(spec: LoadSpec, concurrency: int, t0: float | None = None) -> list[Record]:
+    """`t0` (time.perf_counter) is the level start; pass it to align other recordings on it."""
     records: list[Record] = []
-    t0 = time.perf_counter()
+    t0 = time.perf_counter() if t0 is None else t0
     stop_at = spec.warmup_s + spec.duration_s
     counter = [0]
 
@@ -159,11 +160,12 @@ async def closed_loop(spec: LoadSpec, concurrency: int) -> list[Record]:
     return records
 
 
-async def open_loop(spec: LoadSpec, rate: float, seed: int, max_in_flight: int = 1024) -> list[Record]:
+async def open_loop(spec: LoadSpec, rate: float, seed: int, max_in_flight: int = 1024,
+                    t0: float | None = None) -> list[Record]:
     rng = random.Random(seed)
     records: list[Record] = []
     tasks: list[asyncio.Task] = []
-    t0 = time.perf_counter()
+    t0 = time.perf_counter() if t0 is None else t0
     stop_at = spec.warmup_s + spec.duration_s
     async with _client(spec, max_in_flight) as client:
         t_next, i = rng.expovariate(rate), 0

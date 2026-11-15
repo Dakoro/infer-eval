@@ -77,6 +77,27 @@ class SLO:
 
 
 @dc.dataclass
+class GpuOptions:
+    """GPU recording (infer-gpu) and optional Nsight Systems kernel capture."""
+
+    hz: float = 20.0
+    gpus: list[int] = dc.field(default_factory=list)  # NVML indices; empty = all
+    gpm: bool = True
+    pcie: bool = True
+    kernels: bool = False
+    kernel_scenarios: list[str] = dc.field(default_factory=list)  # empty = all
+    kernel_levels: list[str] = dc.field(default_factory=list)  # level labels; empty = all
+    capture_s: float = 5.0
+    # Nsight Systems GPU Metrics (hardware counters: SM, tensor, DRAM, PCIe), sampled system-wide.
+    metrics: bool = False
+    metric_scenarios: list[str] = dc.field(default_factory=list)  # empty = all
+    metric_levels: list[str] = dc.field(default_factory=list)  # empty = all
+    metrics_capture_s: float = 5.0
+    metrics_hz: int = 10000
+    metrics_set: str | None = None  # alias from `nsys profile --gpu-metrics-set=help`
+
+
+@dc.dataclass
 class Scenario:
     name: str
     kind: str
@@ -100,6 +121,7 @@ class Campaign:
     scenarios: list[Scenario]
     measurement: Measurement = dc.field(default_factory=Measurement)
     slo: SLO = dc.field(default_factory=SLO)
+    gpu: GpuOptions = dc.field(default_factory=GpuOptions)
     corpus: str | None = None
     api: str = "completions"  # completions | chat
     temperature: float = 0.0
@@ -206,6 +228,39 @@ def _engine(name: str, d: dict | None) -> EngineSpec:
     )
 
 
+def _gpu(d: Any) -> GpuOptions:
+    d = d or {}
+    k = d.get("kernels")
+    if k is True:
+        k = {}
+    g = GpuOptions(
+        hz=float(d.get("hz", 20.0)),
+        gpus=[int(x) for x in _as_list(d.get("gpus"))],
+        gpm=bool(d.get("gpm", True)),
+        pcie=bool(d.get("pcie", True)),
+        kernels=isinstance(k, dict),
+    )
+    if isinstance(k, dict):
+        g.kernel_scenarios = [str(x) for x in _as_list(k.get("scenarios"))]
+        g.kernel_levels = [str(x) for x in _as_list(k.get("levels"))]
+        g.capture_s = float(k.get("capture_s", 5.0))
+    m = d.get("metrics")
+    if m is True:
+        m = {}
+    if isinstance(m, dict):
+        g.metrics = True
+        g.metric_scenarios = [str(x) for x in _as_list(m.get("scenarios"))]
+        g.metric_levels = [str(x) for x in _as_list(m.get("levels"))]
+        g.metrics_capture_s = float(m.get("capture_s", 5.0))
+        g.metrics_hz = int(m.get("hz", 10000))
+        g.metrics_set = m.get("set")
+        if not 10 <= g.metrics_hz <= 200000:
+            raise ConfigError("gpu.metrics.hz must be in [10, 200000]")
+    if not 0 < g.hz <= 200:
+        raise ConfigError("gpu.hz must be in (0, 200]")
+    return g
+
+
 def load_campaign(path: str | Path) -> Campaign:
     path = Path(path)
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -244,6 +299,7 @@ def load_campaign(path: str | Path) -> Campaign:
         scenarios=scenarios,
         measurement=Measurement(**{k: v for k, v in m.items() if k in Measurement.__dataclass_fields__}),
         slo=SLO(**{k: v for k, v in s.items() if k in SLO.__dataclass_fields__}),
+        gpu=_gpu(data.get("gpu")),
         corpus=str((base / corpus).resolve()) if corpus else None,
         api=str(data.get("api", "completions")),
         temperature=float(data.get("temperature", 0.0)),
