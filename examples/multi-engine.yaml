@@ -1,0 +1,26 @@
+# Same model, same precision (BF16), three engines.
+# vLLM and SGLang run in pinned containers; on a DGX Spark use images built for sm_121.
+campaign: engines-qwen3-1.7b
+machine: L1
+registry: models.yaml
+models: [qwen3-1.7b]
+output_dir: ../results
+
+engines:
+  llamacpp: {mode: launch, port: 8080}
+  vllm:
+    mode: launch
+    port: 8000
+    image: vllm/vllm-openai:<pinned tag or digest>
+    extra_args: [--gpu-memory-utilization, "0.85"]
+  sglang:
+    mode: attach               # started by hand: python -m sglang.launch_server ... --enable-metrics --disable-radix-cache
+    url: http://127.0.0.1:30000
+
+measurement: {warmup_s: 60, duration_s: 120, repeats: 3, cool_below_c: 65}
+slo: {ttft_ms: 1000, itl_ms: 50, attainment: 0.95}
+
+scenarios:
+  - {name: prefill, kind: prefill, prompt_tokens: [128, 512, 2048], repeats: 1}
+  - {name: decode,  kind: decode,  output_tokens: 256, concurrency: [1, 8]}
+  - {name: sweep,   kind: closed,  prompt_tokens: 512, output_tokens: 128, concurrency: [1, 2, 4, 8, 16]}
