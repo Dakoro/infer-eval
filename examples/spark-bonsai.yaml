@@ -1,0 +1,36 @@
+# Bonsai-8B on a DGX Spark (GB10, 128 GB unified LPDDR5x, ~273 GB/s).
+# Same scenarios as l1-bonsai (RTX 4070 Laptop) so that the two reports compare level by level,
+# plus higher concurrency that the 8 GB laptop could not hold.
+# Run it on each Spark with its own machine name (spark-1, spark-2): the gap between two
+# identical units is the noise floor of any comparison.
+campaign: spark-bonsai
+machine: spark-1
+registry: models.yaml          # check path and binary of bonsai-8b on this machine (aarch64 build)
+models: [bonsai-8b]
+corpus: ../book.txt
+output_dir: ../results
+api: completions
+
+engines:
+  llamacpp: {mode: launch, port: 8080, ctx_per_slot: 1024}
+
+measurement:
+  warmup_s: 120
+  duration_s: 120
+  repeats: 3
+  cool_below_c: 65
+  cool_timeout_s: 600
+
+slo: {ttft_ms: 1000, itl_ms: 50, attainment: 0.95}
+
+gpu:
+  hz: 5                        # NVML refreshes slowly on many GPUs: faster sampling only repeats values
+  metrics: {scenarios: [prefill, decode, sweep], capture_s: 10}   # needs counter access, see the checklist
+
+scenarios:
+  - {name: native,  kind: native,  prompt_tokens: 512, output_tokens: 128, batch: [1, 2, 4, 8, 16, 32, 64]}
+  - {name: prefill, kind: prefill, prompt_tokens: [128, 512, 2048, 8192], warmup_s: 20, duration_s: 60, repeats: 1}
+  - {name: decode,  kind: decode,  prompt_tokens: 32, output_tokens: 512, concurrency: [1, 4, 16, 32, 64]}
+  - {name: sweep,   kind: closed,  prompt_tokens: 512, output_tokens: 128, concurrency: [1, 2, 4, 8, 16, 32, 64]}
+  - {name: poisson, kind: open,    prompt_tokens: 512, output_tokens: 128, slots: 64,
+     rates: [0.5, 1.0, 1.5, 2.0, 3.0, 4.0], repeats: 1}

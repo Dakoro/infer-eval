@@ -17,6 +17,7 @@ import json
 import math
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -74,7 +75,7 @@ def _fmt(v) -> str:
 
 def record(out: Path, hz: float = 20.0, gpus: list[int] | None = None, duration_s: float | None = None,
            gpm: bool = True, gpm_interval_s: float = 0.1, pcie: bool = True, pcie_period_s: float = 1.0,
-           command: list[str] | None = None, log=print) -> int:
+           command: list[str] | None = None, until_stdin_eof: bool = False, log=print) -> int:
     """Sample until SIGTERM/SIGINT, `duration_s`, or the end of `command`. Returns an exit code."""
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -84,8 +85,18 @@ def record(out: Path, hz: float = 20.0, gpus: list[int] | None = None, duration_
         log(f"infer-gpu record: {e}")
         return 3
     stop = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: stop.set())
+    if until_stdin_eof:
+        # Remote use over ssh: closing the connection's stdin stops the recorder cleanly.
+        def watch():
+            try:
+                while sys.stdin.read(4096):
+                    pass
+            except (OSError, ValueError):
+                pass
+            stop.set()
+        threading.Thread(target=watch, daemon=True).start()
 
     try:
         n = nv.nvmlDeviceGetCount()
@@ -114,6 +125,8 @@ def record(out: Path, hz: float = 20.0, gpus: list[int] | None = None, duration_
         }
         # The meta file is the readiness signal: a caller may start its load once it exists.
         meta_path(out).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        if until_stdin_eof:
+            print("READY", flush=True)
 
         if pcie_thread:
             pcie_thread.start()

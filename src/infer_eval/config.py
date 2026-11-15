@@ -39,6 +39,7 @@ class Model:
     context: int | None = None
     family: str | None = None
     params_b: float | None = None
+    active_params_b: float | None = None  # MoE: parameters used per token (None = dense)
     artifacts: dict[str, Artifact] = dc.field(default_factory=dict)
 
 
@@ -77,6 +78,17 @@ class SLO:
 
 
 @dc.dataclass
+class RemoteNode:
+    """Another machine of the cluster whose GPUs are recorded too (over ssh)."""
+
+    host: str  # ssh destination, e.g. spark-2 or user@10.0.0.2
+    workdir: str = "~/infer-eval"  # infer-eval checkout on that machine
+    run: str = "uv run --no-sync infer-gpu"  # how to call infer-gpu there
+    gpus: list[int] = dc.field(default_factory=list)
+    ssh_args: list[str] = dc.field(default_factory=list)
+
+
+@dc.dataclass
 class GpuOptions:
     """GPU recording (infer-gpu) and optional Nsight Systems kernel capture."""
 
@@ -95,6 +107,7 @@ class GpuOptions:
     metrics_capture_s: float = 5.0
     metrics_hz: int = 10000
     metrics_set: str | None = None  # alias from `nsys profile --gpu-metrics-set=help`
+    remote: list[RemoteNode] = dc.field(default_factory=list)
 
 
 @dc.dataclass
@@ -154,6 +167,7 @@ def _model(name: str, d: dict) -> Model:
         context=d.get("context"),
         family=d.get("family"),
         params_b=d.get("params_b"),
+        active_params_b=d.get("active_params_b"),
         artifacts=arts,
     )
 
@@ -256,6 +270,16 @@ def _gpu(d: Any) -> GpuOptions:
         g.metrics_set = m.get("set")
         if not 10 <= g.metrics_hz <= 200000:
             raise ConfigError("gpu.metrics.hz must be in [10, 200000]")
+    for r in _as_list(d.get("remote")):
+        if isinstance(r, str):
+            r = {"host": r}
+        if not isinstance(r, dict) or not r.get("host"):
+            raise ConfigError("gpu.remote entries need a host")
+        g.remote.append(RemoteNode(
+            host=str(r["host"]), workdir=str(r.get("workdir", "~/infer-eval")),
+            run=str(r.get("run", "uv run --no-sync infer-gpu")),
+            gpus=[int(x) for x in _as_list(r.get("gpus"))],
+            ssh_args=[str(x) for x in _as_list(r.get("ssh_args"))]))
     if not 0 < g.hz <= 200:
         raise ConfigError("gpu.hz must be in (0, 200]")
     return g

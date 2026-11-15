@@ -128,6 +128,14 @@ def test_model_info_from_gguf_file(tmp_path):
     assert bits_per_weight("Q8_0") == 8.5 and bits_per_weight("awq") == 4.25 and bits_per_weight("xyz") is None
 
 
+def test_split_gguf_counts_every_shard(tmp_path):
+    from infer_gpu.analysis import weights_bytes
+    for i in (1, 2, 3):
+        (tmp_path / f"gpt-oss-120b-mxfp4-0000{i}-of-00003.gguf").write_bytes(b"\0" * (100 * i))
+    size, src = weights_bytes(str(tmp_path / "gpt-oss-120b-mxfp4-00001-of-00003.gguf"))
+    assert size == 600 and src == "3 GGUF shards"
+
+
 def test_legacy_nvidia_smi_csv(tmp_path):
     p = tmp_path / "gpu.csv"
     p.write_text(textwrap.dedent("""\
@@ -313,3 +321,92 @@ def test_campaign_with_fake_gpu_and_nsys(tmp_path, fake_nvml, monkeypatch, capsy
     lv = (root / "gpu_levels.csv").read_text()
     assert "ph_decode_share" in lv and "mbu" in lv and "hw_sm_active" in lv
     assert len(list((root / "gpu_plots").glob("*.png"))) == 3
+
+
+# ------------------------------------------------------------- multi-node / MoE
+def test_remote_clock_conversion_and_merge():
+    from infer_gpu.trace import merge
+    local = TraceSet({0: Trace(0, [100.0, 101.0], {"power_w": [50.0, 50.0]})},
+                     {"perf_at_start": 100.0, "unix_at_start": 1_000_000.0,
+                      "devices": [{"index": 0, "name": "local"}]}, "infer-gpu")
+    # Remote monotonic clock is 5000 s ahead, and its wall clock 0.25 s behind the local one.
+    remote = TraceSet({0: Trace(0, [5100.0, 5101.0], {"power_w": [80.0, 80.0]})},
+                      {"perf_at_start": 5100.0, "unix_at_start": 999_999.75,
+                       "devices": [{"index": 0, "name": "remote"}]}, "infer-gpu")
+    m = merge(local, {"spark-2": remote})
+    assert sorted(m.traces) == [0, 100]
+    assert m.traces[100].t == [pytest.approx(99.75), pytest.approx(100.75)]
+    assert m.device(100)["host"] == "spark-2" and m.device(0)["host"] == "local"
+
+
+def test_moe_roofline_uses_active_parameters():
+    man = {"campaign": {"models": [{"name": "moe", "params_b": 117, "active_params_b": 5.1, "artifacts": {
+        "llamacpp": {"path": "/nonexistent.gguf", "precision": "mxfp4"}}}]}}
+    info = model_info(man, "moe", "llamacpp")
+    assert info["weights_bytes"] == pytest.approx(117e9 * 4.25 / 8)
+    assert info["step_bytes"] == pytest.approx(5.1e9 * 4.25 / 8)
+    from infer_gpu.analysis import roofline
+    r = roofline({"kind": "decode", "tpot_ms_p50": 20.0}, info, peak_bw_gbs=273, peak_tflops=None)
+    # 2.71 GB per step, 50 steps/s -> 135 GB/s, about half of one Spark's 273 GB/s.
+    assert r["decode_weight_bw_gbs"] == pytest.approx(135.5, rel=0.01) and r["mbu"] == pytest.approx(0.496, rel=0.01)
+
+
+def test_campaign_records_a_remote_node(tmp_path, fake_nvml, monkeypatch):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("ssh", "scp"):
+        f = bindir / name
+        f.write_text(f"#!/bin/sh\nFAKE_SSH_PROG={name} exec {sys.executable} {HERE / 'fake_ssh.py'} \"$@\"\n")
+        f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    server = bindir / "llama-server"
+    server.write_text(f"#!/bin/sh\nexec {sys.executable} {MOCK} --flavor llamacpp \"$@\"\n")
+    server.chmod(server.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    import socket
+    sk = socket.socket()
+    sk.bind(("127.0.0.1", 0))
+    port = sk.getsockname()[1]
+    sk.close()
+    model = tmp_path / "m.gguf"
+    model.write_bytes(b"\0" * 4096)
+    camp = tmp_path / "c.yaml"
+    camp.write_text(textwrap.dedent(f"""\
+        campaign: two-nodes
+        machine: test
+        output_dir: results
+        prompt_pool: 16
+        measurement: {{warmup_s: 0.5, duration_s: 2, repeats: 1, drain_s: 5, request_timeout_s: 30}}
+        slo: {{ttft_ms: 200, itl_ms: 20}}
+        gpu:
+          hz: 20
+          remote: [{{host: user@spark-2, workdir: '{tmp_path}', run: '{sys.executable} -m infer_gpu'}}]
+        models:
+          demo:
+            params_b: 1
+            artifacts: {{llamacpp: {{path: '{model}', precision: q8_0}}}}
+        engines:
+          llamacpp: {{mode: launch, port: {port}, binary: '{bindir}', startup_timeout_s: 20}}
+        scenarios:
+          - {{name: decode, kind: decode, output_tokens: [16], concurrency: [1]}}
+        """))
+    c = load_campaign(camp)
+    assert c.gpu.remote[0].host == "user@spark-2"
+    logs = []
+    r = Runner(c, log=logs.append)
+    from test_infer_eval import WS
+    from infer_eval.prompts import PromptPool
+    monkeypatch.setattr(r, "_pool", lambda a: r._pools.setdefault(
+        (a.model.name, a.spec.name), PromptPool(WS(), " ".join(f"w{i}" for i in range(20000)))))
+    root = r.run()
+    assert not [m for m in logs if m.lstrip().startswith("!")], logs
+    d = next(root.rglob("summary.json")).parent
+    assert (d / "gpu_trace.spark-2.csv").exists() and (d / "gpu_trace.spark-2.meta.json").exists()
+    s = json.loads((d / "summary.json").read_text())
+    assert s["gpu_count"] == 2 and s["gpu_remote_hosts"] == ["user@spark-2"]
+    from infer_gpu.trace import load_level
+    ts = load_level(d)
+    lo, hi = s["t0_perf"], s["t0_perf"] + 2.5
+    # Same machine in the test: the remote samples land inside the level on the local clock.
+    assert any(lo <= t <= hi for t in ts.traces[100].t)
+    md = build(root, with_plots=False, log=lambda m: None).read_text()
+    assert "| Host |" in md and "spark-2" in md

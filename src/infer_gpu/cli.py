@@ -51,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--gpm-interval", type=float, default=0.1, help="seconds between GPM snapshots")
     p.add_argument("--no-pcie", action="store_true")
     p.add_argument("--pcie-period", type=float, default=1.0)
+    p.add_argument("--until-stdin-eof", action="store_true",
+                   help="stop when stdin closes (remote recording over ssh); prints READY once sampling")
     p.add_argument("command", nargs=argparse.REMAINDER, help="-- command to run while recording")
 
     p = sub.add_parser("analyze", help="analyse one trace, or one infer-eval run directory")
@@ -129,7 +131,8 @@ def main(argv: list[str] | None = None) -> int:
         cmd = a.command[1:] if a.command and a.command[0] == "--" else a.command
         return record(Path(a.out), a.hz, _gpus(a.gpus), a.duration, gpm=not a.no_gpm,
                       gpm_interval_s=a.gpm_interval, pcie=not a.no_pcie, pcie_period_s=a.pcie_period,
-                      command=cmd or None, log=lambda m: print(m, file=sys.stderr))
+                      command=cmd or None, until_stdin_eof=a.until_stdin_eof,
+                      log=lambda m: print(m, file=sys.stderr))
 
     if a.cmd == "analyze":
         from .analysis import analyze, load_records

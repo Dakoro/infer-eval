@@ -107,6 +107,24 @@ gpu:
     # set: ad10x    # jeu de métriques (nsys profile --gpu-metrics-set=help) ; défaut : le premier adapté au GPU
 ```
 
+### Modèles MoE
+
+Pour un modèle à experts (MoE), chaque token ne lit que les experts vers lesquels il est routé. Renseigner `active_params_b` dans le registre (`examples/models.yaml`) : le rapport calcule alors les octets lus par pas de décodage comme taille des poids × actifs / total, au lieu de la taille complète. Avec plusieurs utilisateurs, leurs tokens touchent des experts différents : le chiffre devient une borne inférieure. Les GGUF découpés (`-00001-of-0000N.gguf`) sont comptés en entier.
+
+### Plusieurs nœuds (ex. deux DGX Spark en parallélisme de tenseurs)
+
+infer-eval tourne sur le nœud principal et se connecte au serveur en mode `attach` (le serveur multi-nœuds est lancé par sa propre recette). Les GPU des autres nœuds sont enregistrés par `ssh` :
+
+```yaml
+gpu:
+  hz: 5
+  remote: [{host: spark-2, workdir: ~/infer-eval}]   # options : run, gpus, ssh_args
+```
+
+À chaque palier, `infer-gpu record --until-stdin-eof` est lancé sur le nœud distant ; il s'arrête quand la session ssh se ferme, puis sa trace est rapatriée en `gpu_trace.<hôte>.csv`. Les horloges monotones différant d'une machine à l'autre, les échantillons distants sont replacés sur l'horloge locale via l'heure système : les nœuds doivent être synchronisés en NTP (`chronyc tracking`, écart de quelques ms). Prérequis : connexion ssh par clé du nœud principal vers les autres (déjà en place après la configuration de cluster NVIDIA), et infer-eval installé sur chaque nœud (`uv sync --extra gpu`). Le rapport additionne puissance et énergie de tous les GPU, et prend la somme des bandes passantes crêtes pour le calcul de bande passante utilisée (`--peak-bw-gbs` s'entend par GPU). Les GPU Metrics Nsight ne sont capturés que sur le nœud principal.
+
+Campagnes prêtes : `examples/spark-bonsai.yaml` et `examples/spark-gptoss120b.yaml` (un Spark, llama.cpp), `examples/spark2-deepseek-v4-flash.yaml` (deux Spark, vLLM en attach).
+
 ### Quelles parties du GPU travaillent : les compteurs matériels
 
 NVML dit *combien* le GPU travaille (puissance, horloges, taux d'occupation). Pour savoir *quelles unités* sont sollicitées, il faut les compteurs matériels, que seuls les outils Nsight lisent sur les GPU grand public et pro :

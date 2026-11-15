@@ -21,3 +21,40 @@ models:
       vllm:     {path: Qwen/Qwen3-1.7B, precision: bf16}
       sglang:   {path: Qwen/Qwen3-1.7B, precision: bf16}
       llamacpp: {path: ~/models/Qwen3-1.7B-BF16.gguf, precision: bf16, binary: ~/llama.cpp/build/bin}
+
+  # --- Lab: DGX Spark ---------------------------------------------------------------
+  # MoE models: active_params_b is what a token reads; the GPU report's bandwidth figures use it.
+  gpt-oss-120b:
+    family: gpt-oss
+    params_b: 116.83
+    active_params_b: 5.1
+    context: 131072
+    tokenizer: server
+    artifacts:
+      llamacpp:
+        path: ~/models/gpt-oss-120b-mxfp4-00001-of-00003.gguf   # ggml-org/gpt-oss-120b-GGUF (3 shards)
+        precision: mxfp4
+        binary: ~/llama.cpp/build-cuda/bin                       # upstream llama.cpp, CUDA sm_121 on GB10
+        extra_args: [-fa, "on"]                                  # server and native bench alike
+
+  deepseek-v4-flash:
+    family: deepseek-v4
+    params_b: 284
+    active_params_b: 13
+    context: 200000
+    tokenizer: server                      # vLLM /tokenize
+    artifacts:
+      vllm:
+        path: deepseek-ai/DeepSeek-V4-Flash   # the checkpoint the 2-Spark recipe serves (0731, FP8...)
+        precision: fp8
+
+  glm-5.3-flash:
+    family: glm-5
+    params_b: 320
+    active_params_b: 18
+    context: 131072
+    tokenizer: server
+    artifacts:
+      vllm:
+        path: nvidia/GLM-5.3-Flash-NVFP4
+        precision: nvfp4

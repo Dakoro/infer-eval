@@ -168,12 +168,20 @@ def build(root: Path, peak_bw_gbs: float | None = None, peak_tflops: float | Non
         md += [f"Driver {sysi.get('driver', '?')}, CUDA {sysi.get('cuda_driver', '?')}. "
                f"Sampling: {meta.get('hz_requested', '?')} Hz requested"
                + (f", {meta['hz_achieved']} Hz achieved" if meta.get("hz_achieved") else "") + ".", ""]
+        hosts = any(d.get("host") not in (None, "local") for d in meta["devices"])
         md.append(_table(
+            (["Host"] if hosts else []) +
             ["GPU", "Name", "VRAM", "Power limit", "Max SM clock", "Peak memory BW (est.)", "GPM"],
-            [[str(d["index"]), d.get("name", "?"), _n((d.get("memory_total_mib") or 0) / 1024, "{:.0f} GiB"),
+            [([d.get("host", "local")] if hosts else []) +
+             [str(d["index"]), d.get("name", "?"),
+              _n((d.get("memory_total_mib") or 0) / 1024 if d.get("memory_total_mib") else None, "{:.0f} GiB"),
               _n(d.get("power_limit_w"), "{:.0f} W"), _n(d.get("max_sm_mhz"), "{:.0f} MHz"),
               _n(peak_bw_gbs or d.get("peak_mem_bw_gbs_est"), "{:.0f} GB/s"), "yes" if d.get("gpm") else "no"]
              for d in meta["devices"]]))
+        if hosts:
+            md += ["", "Remote GPUs are recorded over ssh and placed on this machine's clock through the "
+                   "wall clock: keep the nodes NTP-synchronised (`chronyc tracking`). Power and energy are "
+                   "summed over all GPUs; the bandwidth roofline uses the sum of the per-GPU peaks."]
         md.append("")
     if not agg:
         md += ["No GPU trace found in this campaign (no NVML recorder and no nvidia-smi during the runs).", ""]

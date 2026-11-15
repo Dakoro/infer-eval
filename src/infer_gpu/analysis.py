@@ -222,6 +222,10 @@ def weights_bytes(path: str | None) -> tuple[int | None, str | None]:
     if not path:
         return None, None
     p = os.path.expanduser(path)
+    split = re.match(r"^(.*)-\d{5}-of-(\d{5})\.gguf$", p)
+    if split and os.path.isfile(p):  # split GGUF: every shard holds weights
+        shards = glob.glob(f"{split.group(1)}-*-of-{split.group(2)}.gguf")
+        return sum(os.path.getsize(f) for f in shards), f"{len(shards)} GGUF shards"
     if os.path.isfile(p):
         return os.path.getsize(p), "file"
     files: list[str] = []
@@ -249,8 +253,14 @@ def model_info(manifest: dict, model: str, engine: str) -> dict[str, Any]:
         params = m.get("params_b")
         if size is None and params and bits_per_weight(art.get("precision")):
             size, src = params * 1e9 * bits_per_weight(art.get("precision")) / 8, "params x precision"
-        return {"params_b": params, "precision": art.get("precision"), "weights_bytes": size,
-                "weights_source": src}
+        active = m.get("active_params_b")
+        info = {"params_b": params, "active_params_b": active, "precision": art.get("precision"),
+                "weights_bytes": size, "weights_source": src}
+        # MoE: a token reads only the routed experts (plus the shared layers counted in the
+        # active parameters), so the bytes read per step scale with active / total.
+        if size and active and params and active < params:
+            info["step_bytes"] = size * active / params
+        return info
     return {}
 
 
@@ -258,7 +268,9 @@ def roofline(summary: dict, info: dict, peak_bw_gbs: float | None,
              peak_tflops: float | None) -> dict[str, Any]:
     out: dict[str, Any] = {}
     kind = summary.get("kind")
-    wb = info.get("weights_bytes")
+    # Bytes read per decode step: all weights for a dense model, the active experts for a MoE
+    # (a lower bound with several users, whose tokens are routed to different experts).
+    wb = info.get("step_bytes") or info.get("weights_bytes")
     if kind in ("decode", "closed", "open"):
         # Each decode step reads every weight once; all running sequences share the step.
         # TPOT (first to last token / tokens) is immune to several tokens arriving per chunk.
@@ -271,7 +283,7 @@ def roofline(summary: dict, info: dict, peak_bw_gbs: float | None,
     if kind == "prefill":
         tok_s = (summary.get("timings_prefill_tok_s_p50") or summary.get("srv_prefill_tok_s")
                  or summary.get("client_prefill_tok_s"))
-        params = info.get("params_b")
+        params = info.get("active_params_b") or info.get("params_b")
         if tok_s and params:
             tf = 2 * params * 1e9 * tok_s / 1e12  # 2 FLOPs per weight per token, attention excluded
             out["prefill_tflops"] = tf
@@ -351,12 +363,17 @@ def analyze(ts: TraceSet, summary: dict, records: list[dict] | None, info: dict 
         per_gpu.append(st)
     agg = aggregate_gpus(per_gpu)
     dev0 = ts.device(min(ts.traces)) if ts.traces else {}
-    peak_bw = peak_bw_gbs or dev0.get("peak_mem_bw_gbs_est")
+    # Per-GPU peak; with tensor parallelism every traced GPU reads its share of the weights,
+    # so the roofline is the sum over the GPUs (local and remote nodes).
+    peak_bw = (peak_bw_gbs or dev0.get("peak_mem_bw_gbs_est") or 0) * max(1, len(ts.traces)) or None
+    if peak_tflops:
+        peak_tflops = peak_tflops * max(1, len(ts.traces))
     res: dict[str, Any] = {
         "trace_source": ts.source, "aligned": ts.aligned,
         "hz_requested": ts.meta.get("hz_requested"), "hz_achieved": ts.meta.get("hz_achieved"),
         "peak_mem_bw_gbs": peak_bw, "peak_tflops": peak_tflops,
         "weights_bytes": info.get("weights_bytes"), "weights_source": info.get("weights_source"),
+        "step_bytes": info.get("step_bytes"), "gpus_traced": len(ts.traces),
         **agg, **efficiency(summary, agg), **roofline(summary, info, peak_bw, peak_tflops),
     }
     res["per_gpu"] = per_gpu

@@ -1,0 +1,33 @@
+# DeepSeek-V4-Flash (MoE, 284B total / 13B active) on TWO DGX Spark, tensor parallel over ConnectX-7.
+# vLLM is started by the 2-Spark recipe (head + headless worker); infer-eval runs on the head node
+# and attaches to its API. Both nodes' GPUs are recorded: the head locally, the worker over ssh.
+# Before running: check the inter-Spark link (>= 184 Gbit/s), key-based ssh head -> worker,
+# infer-eval installed on the worker (uv sync --extra gpu), clocks NTP-synced on both nodes.
+campaign: spark2-deepseek-v4-flash
+machine: spark-1+spark-2
+registry: models.yaml
+models: [deepseek-v4-flash]
+corpus: ../book.txt
+output_dir: ../results
+api: completions
+
+engines:
+  vllm: {mode: attach, url: "http://127.0.0.1:8000"}
+
+measurement:
+  warmup_s: 60
+  duration_s: 120
+  repeats: 2
+
+slo: {ttft_ms: 3000, itl_ms: 60, attainment: 0.95}
+
+gpu:
+  hz: 5
+  remote: [{host: spark-2, workdir: ~/infer-eval}]             # the worker node (ssh alias)
+  metrics: {scenarios: [prefill, decode, sweep], capture_s: 10}  # Nsight GPU Metrics: head node only
+
+scenarios:
+  - {name: prefill, kind: prefill, prompt_tokens: [512, 2048, 8192, 32768], warmup_s: 20, duration_s: 60, repeats: 1}
+  - {name: decode,  kind: decode,  prompt_tokens: 32, output_tokens: 512, concurrency: [1, 2, 4, 8, 16]}
+  - {name: sweep,   kind: closed,  prompt_tokens: 512, output_tokens: 128, concurrency: [1, 2, 4, 8, 16, 32]}
+  - {name: poisson, kind: open,    prompt_tokens: 512, output_tokens: 128, rates: [0.1, 0.2, 0.3, 0.5, 0.8], repeats: 1}

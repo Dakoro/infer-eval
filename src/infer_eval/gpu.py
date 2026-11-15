@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import csv
 import re
+import re
+import select
+import shlex
 import shutil
 import signal
+import uuid
 import subprocess
 import sys
 import time
@@ -79,6 +83,7 @@ class Sampler:
         self.proc = None
         self._f = None
         self.mode: str | None = None
+        self.remotes: list[_RemoteRecorder] = []
 
     def _start_recorder(self) -> bool:
         o = self.opts
@@ -122,9 +127,17 @@ class Sampler:
                 ["nvidia-smi", f"--query-gpu={QUERY}", "--format=csv,nounits", "-l", "1"],
                 stdout=self._f, stderr=subprocess.DEVNULL)
             self.mode = "nvidia-smi"
+        # Other nodes of the cluster: only alongside a local infer-gpu trace, whose clock they join.
+        if self.mode == "infer-gpu" and self.opts is not None:
+            for node in getattr(self.opts, "remote", []) or []:
+                r = _RemoteRecorder(node, self.trace.parent, self.opts.hz, self.log)
+                if r.start():
+                    self.remotes.append(r)
         return self
 
     def __exit__(self, *exc):
+        for r in self.remotes:
+            r.stop()
         if self.proc:
             self.proc.send_signal(signal.SIGTERM)
             try:
@@ -139,8 +152,8 @@ class Sampler:
         """Figures for summary.json, over the measurement window when it is known."""
         if self.mode == "infer-gpu" and self.trace.exists():
             from infer_gpu.analysis import aggregate_gpus, window_stats
-            from infer_gpu.trace import load_infer_gpu
-            ts = load_infer_gpu(self.trace)
+            from infer_gpu.trace import load_level
+            ts = load_level(self.trace.parent)  # local GPUs plus those fetched from remote nodes
             if not ts.traces:
                 return {}
             lo = (t0 or 0.0) + warmup_s
@@ -153,6 +166,9 @@ class Sampler:
                     "gpm_tensor_mean": "gpu_tensor_pct_mean", "gpm_dram_bw_mean": "gpu_dram_bw_pct_mean"}
             out = {new: a[old] for old, new in keys.items() if a.get(old) is not None}
             out["gpu_trace"] = "gpu_trace.csv"
+            out["gpu_count"] = len(ts.traces)
+            if self.remotes:
+                out["gpu_remote_hosts"] = [r.node.host for r in self.remotes if r.fetched]
             return out
         if not self.path.exists():
             return {}
@@ -175,6 +191,68 @@ class Sampler:
             "gpu_temp_c_end": temp[-1],
             "gpu_util_pct_mean": sum(util) / len(util),
         }
+
+
+class _RemoteRecorder:
+    """`infer-gpu record` on another node over ssh; its trace is copied back after the level.
+
+    The remote recorder stops when its stdin closes, so ending the ssh session is enough.
+    """
+
+    def __init__(self, node, local_dir: Path, hz: float, log):
+        self.node, self.local_dir, self.hz, self.log = node, local_dir, hz, log
+        self.tag = re.sub(r"[^A-Za-z0-9_.-]+", "-", node.host.split("@")[-1])
+        self.rdir = f"/tmp/infer-gpu/{uuid.uuid4().hex[:12]}"
+        self.proc = None
+        self.fetched = False
+
+    def _ssh(self) -> list[str]:
+        return ["ssh", "-o", "BatchMode=yes", *self.node.ssh_args, self.node.host]
+
+    def start(self) -> bool:
+        n = self.node
+        rec = f"{n.run} record -o {self.rdir}/gpu_trace.csv --hz {self.hz} --until-stdin-eof"
+        if n.gpus:
+            rec += " --gpus " + ",".join(str(g) for g in n.gpus)
+        cmd = f"mkdir -p {self.rdir} && cd {n.workdir} && exec {rec}"
+        self.proc = subprocess.Popen([*self._ssh(), cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:  # wait for READY: the remote sampler is running
+            if self.proc.poll() is not None:
+                break
+            r, _, _ = select.select([self.proc.stdout], [], [], 0.2)
+            if r and "READY" in (self.proc.stdout.readline() or ""):
+                return True
+        err = (self.proc.stderr.read() or "").strip()[-300:] if self.proc.poll() is not None else "timeout"
+        self.log(f"   ! remote GPU recording on {n.host} not started: {err}")
+        self._kill()
+        return False
+
+    def _kill(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+
+    def stop(self):
+        if not self.proc:
+            return
+        try:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            self._kill()
+        scp = ["scp", "-q", "-o", "BatchMode=yes", *self.node.ssh_args]
+        ok = True
+        for name, local in (("gpu_trace.csv", f"gpu_trace.{self.tag}.csv"),
+                            ("gpu_trace.meta.json", f"gpu_trace.{self.tag}.meta.json")):
+            p = subprocess.run([*scp, f"{self.node.host}:{self.rdir}/{name}", str(self.local_dir / local)],
+                               capture_output=True, text=True)
+            ok = ok and p.returncode == 0
+        subprocess.run([*self._ssh(), f"rm -rf {shlex.quote(self.rdir)}"], capture_output=True)
+        self.fetched = ok
+        if not ok:
+            self.log(f"   ! could not copy the GPU trace back from {self.node.host}")
 
 
 def _recorder_importable() -> bool:
