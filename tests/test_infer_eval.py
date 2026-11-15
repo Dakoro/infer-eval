@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+
+from infer_eval import prom
+from infer_eval.analysis import pct, predict_closed
+from infer_eval.client import LoadSpec, open_loop
+from infer_eval.config import load_campaign
+from infer_eval.engines.llamacpp import parse_batched_bench
+from infer_eval.prompts import PromptPool
+from infer_eval.runner import Runner
+
+HERE = Path(__file__).parent
+MOCK = HERE / "mock_engine.py"
+
+BATCHED_BENCH_OUT = """
+llama_batched_bench: n_kv_max = 24576, n_batch = 2048, n_ubatch = 512, flash_attn = -1
+
+|    PP |     TG |    B |   N_KV |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      T s |    S t/s |
+|-------|--------|------|--------|----------|----------|----------|----------|----------|----------|
+|   512 |    128 |    1 |    640 |    0.176 |  2903.30 |    0.817 |   156.68 |    0.993 |   644.33 |
+|   512 |    128 |    2 |   1280 |    0.316 |  3241.44 |    1.018 |   251.43 |    1.334 |   959.46 |
+|   512 |    128 |    4 |   2560 |    0.623 |  3286.89 |    1.691 |   302.76 |    2.314 |  1106.21 |
+"""
+
+
+# ---------------------------------------------------------------- unit tests
+def test_prom_parse_sums_labels_and_skips_buckets():
+    text = textwrap.dedent("""\
+        # HELP x
+        vllm:prompt_tokens_total{model_name="a"} 10
+        vllm:prompt_tokens_total{model_name="b"} 5
+        vllm:ttft_seconds_bucket{le="1"} 3
+        vllm:ttft_seconds_sum{model_name="a"} 1.5
+        vllm:ttft_seconds_count{model_name="a"} 3
+        """)
+    d = prom.parse(text)
+    assert d["vllm:prompt_tokens_total"] == 15
+    assert "vllm:ttft_seconds_bucket" not in d
+    assert prom.hist_mean({}, d, "vllm:ttft_seconds") == 0.5
+
+
+def test_percentile_matches_linear_interpolation():
+    assert pct([1, 2, 3, 4], 50) == 2.5
+    assert pct([10], 95) == 10
+    assert pct([], 50) is None
+
+
+def test_parse_batched_bench_and_prediction():
+    rows = parse_batched_bench(BATCHED_BENCH_OUT)
+    assert [r["batch"] for r in rows] == [1, 2, 4]
+    assert rows[0]["s_tg_tok_s"] == 156.68
+    p = predict_closed(512, 128, rows[0]["s_pp_tok_s"], rows[0]["s_tg_tok_s"])
+    # Same figure as the laptop analysis: about 132 output tok/s at N=1.
+    assert 125 < p["pred_out_tok_s"] < 135
+
+
+# ------------------------------------------------------------- mock servers
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def wait_up(url: str, timeout=15):
+    t = time.time()
+    while time.time() - t < timeout:
+        try:
+            if httpx.get(url + "/health", timeout=1).status_code == 200:
+                return
+        except httpx.HTTPError:
+            time.sleep(0.1)
+    raise RuntimeError("mock did not start")
+
+
+@pytest.fixture
+def mock():
+    procs = []
+
+    def start(flavor: str, **kw) -> str:
+        port = free_port()
+        args = [sys.executable, str(MOCK), "--flavor", flavor, "--port", str(port)]
+        for k, v in kw.items():
+            args += [f"--{k.replace('_', '-')}", str(v)]
+        procs.append(subprocess.Popen(args))
+        url = f"http://127.0.0.1:{port}"
+        wait_up(url)
+        return url
+
+    yield start
+    for p in procs:
+        p.terminate()
+        p.wait()
+
+
+class WS:
+    """Whitespace tokenizer, matching the mock servers."""
+
+    def __init__(self):
+        self.v, self.inv = {}, []
+
+    def encode(self, text):
+        out = []
+        for w in text.split():
+            if w not in self.v:
+                self.v[w] = len(self.inv)
+                self.inv.append(w)
+            out.append(self.v[w])
+        return out
+
+    def decode(self, ids):
+        return " ".join(self.inv[i] for i in ids)
+
+
+def test_poisson_rate_is_respected(mock):
+    url = mock("vllm", itl_ms=1)
+    pool = PromptPool(WS(), "word " * 5000 + " ".join(f"w{i}" for i in range(5000)))
+    spec = LoadSpec(url, "m", "completions", pool.get(32, 50), 4, 0.0, {"ignore_eos": True},
+                    0.0, 10.0, 5.0, 30.0, lambda c: None)
+    recs = asyncio.run(open_loop(spec, rate=20.0, seed=1))
+    # 200 expected; a Poisson count has sd ~14, so this bound fails only on a real bias.
+    assert 150 < len(recs) < 250
+    assert all(r.status == "ok" for r in recs)
+
+
+# ---------------------------------------------------------------- end to end
+def write_campaign(tmp: Path, engines_yaml: str, scenarios_yaml: str, models_yaml: str) -> Path:
+    p = tmp / "campaign.yaml"
+    head = ("campaign: e2e\nmachine: test\noutput_dir: results\nprompt_pool: 32\n"
+            "measurement: {warmup_s: 0.5, duration_s: 2, repeats: 1, drain_s: 5, request_timeout_s: 30}\n"
+            "slo: {ttft_ms: 200, itl_ms: 20, attainment: 0.95}\n")
+    body = "".join(f"{k}:\n{textwrap.indent(v.strip(), '  ')}\n"
+                   for k, v in (("models", models_yaml), ("engines", engines_yaml), ("scenarios", scenarios_yaml)))
+    p.write_text(head + body, encoding="utf-8")
+    return p
+
+
+SCENARIOS = """\
+- {name: prefill, kind: prefill, prompt_tokens: [64, 256]}
+- {name: decode, kind: decode, output_tokens: [32], concurrency: [1, 4]}
+- {name: sweep, kind: closed, prompt_tokens: 128, output_tokens: 16, concurrency: [1, 4]}
+- {name: poisson, kind: open, prompt_tokens: 128, output_tokens: 16, rates: [5, 20]}
+"""
+
+
+def test_attach_three_engines(mock, tmp_path, monkeypatch):
+    urls = {f: mock(f) for f in ("llamacpp", "vllm", "sglang")}
+    engines = "\n".join(f"{f}: {{mode: attach, url: '{u}'}}" for f, u in urls.items())
+    models = "demo:\n  tokenizer: server\n  artifacts: {llamacpp: {path: x.gguf, precision: q8_0}}\n"
+    camp = load_campaign(write_campaign(tmp_path, engines, SCENARIOS, models))
+    r = Runner(camp, log=lambda m: None)
+    # SGLang has no tokenize endpoint: give every engine the mock's whitespace tokenizer.
+    monkeypatch.setattr(r, "_pool", lambda a: r._pools.setdefault(
+        (a.model.name, a.spec.name), PromptPool(WS(), " ".join(f"w{i}" for i in range(20000)))))
+    root = r.run()
+
+    levels = list(root.rglob("summary.json"))
+    assert len(levels) == 3 * (2 + 2 + 2 + 2)
+    for p in levels:
+        s = json.loads(p.read_text())
+        assert s["ok"] > 0 and s["errors"] == 0, p
+        assert s["output_length_ok"] is True, p
+        assert s["mean_prompt_tokens"] == s["prompt_tokens"], p
+        assert not s.get("missing_server_metrics"), (p, s.get("missing_server_metrics"))
+        assert s["srv_prefill_tok_s"] and s["srv_prefill_tok_s"] > 0, p
+    # llama.cpp per-response timings are read and summarised.
+    pre = json.loads(next((root / "demo" / "llamacpp" / "prefill").rglob("summary.json")).read_text())
+    assert pre["timings_prefill_tok_s_p50"] > 0
+    # vLLM's server-side prefill/decode split is read.
+    dec = json.loads(next((root / "demo" / "vllm" / "decode").rglob("summary.json")).read_text())
+    assert dec["srv_decode_ms"] > 0 and dec["srv_decode_tok_s_per_seq"] > 100
+    report = (root / "report.md").read_text()
+    assert "Capacity within the SLO" in report
+    assert (root / "levels.csv").exists() and (root / "summary.csv").exists()
+
+
+def test_launch_llamacpp_with_native(tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    server = bindir / "llama-server"
+    server.write_text(f"#!/bin/sh\nexec {sys.executable} {MOCK} --flavor llamacpp \"$@\"\n")
+    bench = bindir / "llama-batched-bench"
+    bench.write_text("#!/bin/sh\ncat <<'EOF'\n" + BATCHED_BENCH_OUT + "\nEOF\n")
+    for f in (server, bench):
+        f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    model = tmp_path / "m.gguf"
+    model.write_text("fake")
+    port = free_port()
+    engines = f"llamacpp: {{mode: launch, port: {port}, binary: '{bindir}', startup_timeout_s: 20}}"
+    models = f"demo:\n  artifacts: {{llamacpp: {{path: '{model}', precision: q1_0}}}}\n"
+    scen = ("- {name: native, kind: native, prompt_tokens: 512, output_tokens: 128, batch: [1, 2, 4]}\n"
+            "- {name: sweep, kind: closed, prompt_tokens: 64, output_tokens: 16, concurrency: [1, 2]}\n")
+    camp = load_campaign(write_campaign(tmp_path, engines, scen, models))
+    logs: list[str] = []
+    r = Runner(camp, log=logs.append)
+    r.dry_run()
+    assert any("--parallel 2" in l for l in logs)
+    root = r.run()
+    native = json.loads(next(root.rglob("native.json")).read_text())
+    assert [x["batch"] for x in native["rows"]] == [1, 2, 4]
+    assert len(list((root / "demo" / "llamacpp" / "sweep").rglob("summary.json"))) == 2
+    assert "Native micro-benchmarks" in (root / "report.md").read_text()
+    # The server was stopped: the port is free again.
+    with pytest.raises(httpx.HTTPError):
+        httpx.get(f"http://127.0.0.1:{port}/health", timeout=1)
+    # A second run resumes and does nothing.
+    logs.clear()
+    Runner(camp, log=logs.append).run()
+    assert any("already done" in l for l in logs)
