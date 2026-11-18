@@ -6,6 +6,9 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 
+# Archive
+*.tar.gz
+
 # Résultats de campagnes : on ignore tout (traces, requêtes, captures Nsight)...
 results/**
 !results/**/
