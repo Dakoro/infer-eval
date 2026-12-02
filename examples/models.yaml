@@ -1,5 +1,6 @@
 # Model registry: one entry per model, one artifact per engine that can serve it.
 # Compare engines only at the same precision; the report shows each run's precision.
+# Adapt local GGUF paths and llama.cpp binary directories (~ is expanded).
 models:
   bonsai-8b:
     family: qwen3
@@ -8,9 +9,9 @@ models:
     tokenizer: server            # llama-server's /tokenize
     artifacts:
       llamacpp:
-        path: ~/projects/test-inference/bonsai-lab/models/Bonsai-8B.gguf
+        path: ~/models/Bonsai-8B.gguf
         precision: q1_0
-        binary: /home/dakoro/projects/test-inference/bonsai-lab/llama.cpp/build-cuda/bin   # PrismML fork (Q1_0 kernels)
+        binary: ~/llama.cpp-prismml/build-cuda/bin   # PrismML fork (Q1_0 kernels)
 
   qwen3-1.7b:
     family: qwen3

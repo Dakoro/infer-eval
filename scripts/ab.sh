@@ -10,14 +10,15 @@
 #   bash scripts/ab.sh
 # Facultatif : A_LABEL A_ENV B_LABEL B_ENV (ENV = "VAR=valeur" ou vide), PAIRS=2, CLOCK=1305,
 #              REGIMES="n16 n32 pp2048" (n16s : T256, tient en 8 Go avec Qwen3-8B Q4_K_M), NCU=1 (profils Nsight Compute + raisons d'attente),
-#              SKIP_CHECKS=1, OUT=results/exp-ab
+#              SKIP_CHECKS=1, OUT=results/exp-ab, FORCE=1 (ou --force : réutiliser un OUT non vide)
 set -u
+if [ "${1:-}" = "--force" ]; then FORCE=1; fi
 MODEL=${MODEL:?export MODEL=<chemin du GGUF Bonsai-8B>}
 A_BIN=${A_BIN:?export A_BIN=<binaires de la configuration A>}
 B_BIN=${B_BIN:?export B_BIN=<binaires de la configuration B>}
 A_LABEL=${A_LABEL:-sk2}; A_ENV=${A_ENV-GGML_CUDA_MMQ_SK_BLOCKS_PER_SM=2}
 B_LABEL=${B_LABEL:-ld};  B_ENV=${B_ENV-GGML_CUDA_MMQ_SK_BLOCKS_PER_SM=2}
-CORPUS=${CORPUS:-$HOME/projects/infer-eval/book.txt}
+CORPUS=${CORPUS:-book.txt}
 OUT=${OUT:-results/exp-ab}
 CLOCK=${CLOCK:-1305}
 PAIRS=${PAIRS:-2}
@@ -25,6 +26,7 @@ REGIMES=${REGIMES:-"n16 n32 pp2048"}
 NCU=${NCU:-0}
 
 source "$(dirname "$0")/exp-lib.sh"
+check_out_dir || exit 1
 mkdir -p "$OUT" results/counters
 
 regime_args() {

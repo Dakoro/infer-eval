@@ -42,8 +42,32 @@ start_sudo() {
   trap 'sudo nvidia-smi -rgc > /dev/null; sudo nvidia-smi -rmc > /dev/null 2>&1; kill $SUDO_KEEPALIVE 2> /dev/null' EXIT
 }
 
+# check_out_dir : refuse un dossier OUT déjà peuplé sauf si FORCE=1.
+check_out_dir() {
+  if [ -d "$OUT" ] && [ -n "$(ls -A "$OUT" 2>/dev/null)" ] && [ "${FORCE:-0}" != 1 ]; then
+    echo "Erreur : OUT='$OUT' existe déjà et n'est pas vide." >&2
+    echo "Choisis un autre OUT, ou relance avec FORCE=1 pour réutiliser ce dossier (runs.tsv sera mis à jour sans doublon)." >&2
+    return 1
+  fi
+}
+
+# upsert_run_tsv <name> <model> <path> <bytes> <clock> <regime> <build> <kv> <temp0> <status>
+# Ajoute ou remplace atomiquement la ligne correspondant à <name> dans $OUT/runs.tsv.
+upsert_run_tsv() {
+  local tsv="$OUT/runs.tsv" name=$1 tmp
+  mkdir -p "$OUT"
+  tmp=$(mktemp "$OUT/.runs.tsv.XXXXXX") || return 1
+  if [ -s "$tsv" ]; then
+    KEY="$name" awk -F'\t' 'NR == 1 || $1 != ENVIRON["KEY"]' "$tsv" > "$tmp"
+  else
+    printf 'name\tmodel\tpath\tbytes\tclock\tregime\tbuild\tkv\ttemp0\tstatus\n' > "$tmp"
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$@" >> "$tmp"
+  mv -f "$tmp" "$tsv"
+}
+
 # run_one <nom> <étiquette modèle> <chemin modèle> <horloge> <régime> <build> <kv> <dossier binaires> -- <args bench>
-# Lance llama-batched-bench sous `infer-gpu record` et ajoute une ligne à $OUT/runs.tsv.
+# Lance llama-batched-bench sous `infer-gpu record` et met à jour $OUT/runs.tsv sans doublon.
 run_one() {
   local name=$1 label=$2 path=$3 clock=$4 regime=$5 build=$6 kv=$7 bin=$8
   shift 9
@@ -59,7 +83,6 @@ run_one() {
     status=echec
     echo "  pas de résultat, fin du log :"; tail -n 15 "$log"
   fi
-  [ -f "$OUT/runs.tsv" ] || printf 'name\tmodel\tpath\tbytes\tclock\tregime\tbuild\tkv\ttemp0\tstatus\n' > "$OUT/runs.tsv"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$label" "$path" "$(stat -c %s "$path")" \
-    "$clock" "$regime" "$build" "$kv" "$temp0" "$status" >> "$OUT/runs.tsv"
+  upsert_run_tsv "$name" "$label" "$path" "$(stat -c %s "$path")" \
+    "$clock" "$regime" "$build" "$kv" "$temp0" "$status"
 }
