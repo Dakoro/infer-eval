@@ -27,7 +27,7 @@ def _print_stats(a: dict) -> None:
     print(f"VRAM    peak {f('mem_used_mib_max', '{:.0f}')} MiB ({f('mem_used_ratio', '{:.0%}')})")
     thr = {k[4:]: v for k, v in a.items() if k.startswith("thr_") and v}
     print("limits  " + (", ".join(f"{k} {v:.0%}" for k, v in thr.items()) if thr else "none active"))
-    for k in ("j_per_out_tok", "mbu", "prefill_tflops", "idle_in_flight"):
+    for k in ("j_per_out_tok", "mbu", "prefill_tflops", "mfu", "idle_in_flight"):
         if a.get(k) is not None:
             print(f"{k:<8}{a[k]:.3g}")
     for x in a.get("findings", []):
@@ -57,9 +57,22 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("analyze", help="analyse one trace, or one infer-eval run directory")
     p.add_argument("path", help="gpu_trace.csv, or results/<campaign>/<model>/<engine>/<scenario>/<level>/r<n>")
-    p.add_argument("--from", dest="t_from", type=float, default=0.0, help="window start, s after trace start")
+    p.add_argument("--from", dest="t_from", type=float, default=None,
+                   help="window start, s after trace start (or warmup override with --aiperf/--guidellm)")
     p.add_argument("--to", dest="t_to", type=float, help="window end, s after trace start")
+    imp = p.add_mutually_exclusive_group()
+    imp.add_argument("--aiperf", "--from-aiperf", dest="aiperf",
+                     help="AIPerf export directory, profile_export_aiperf.jsonl, or profile_export.json")
+    imp.add_argument("--guidellm", "--from-guidellm", dest="guidellm",
+                     help="GuideLLM export directory or benchmarks.json / benchmarks.jsonl")
+    p.add_argument("--benchmark-index", type=int, default=None,
+                   help="benchmark index inside a multi-run GuideLLM sweep (default: best trace overlap)")
+    p.add_argument("--model-params-b", type=float, help="total model parameters in billions (for MBU/MFU)")
+    p.add_argument("--active-params-b", type=float, help="active parameters in billions for MoE models")
+    p.add_argument("--precision", help="weight precision (e.g. bf16, fp8, q8_0, q4_k_m, q1_0)")
+    p.add_argument("--weights", help="path to local GGUF (or shard), safetensors dir, or HF repo")
     p.add_argument("--peak-bw-gbs", type=float)
+    p.add_argument("--peak-tflops", type=float, help="dense tensor TFLOPS at the run precision, for MFU")
     p.add_argument("--plot", help="write a timeline PNG here")
     p.add_argument("--json", action="store_true")
 
@@ -141,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "analyze":
         from .analysis import analyze, load_records
+        from .importers import anchor_from_trace, load_aiperf, load_guidellm, model_info_from_args
         from .trace import load_infer_gpu, load_level
         path = Path(a.path)
         if path.is_dir():
@@ -150,13 +164,37 @@ def main(argv: list[str] | None = None) -> int:
             recs = load_records(path / "requests.jsonl")
         else:
             ts, recs = load_infer_gpu(path), None
+            t_from = 0.0 if a.t_from is None else a.t_from
             first = min((tr.t[0] for tr in ts.traces.values() if tr.t), default=0.0)
-            summary = {"warmup_s": a.t_from, "duration_s": None if a.t_to is None else a.t_to - a.t_from,
+            summary = {"warmup_s": t_from, "duration_s": None if a.t_to is None else a.t_to - t_from,
                        "t0_perf": first}
         if ts is None or not ts.traces:
             print("no GPU samples found")
             return 1
-        res = analyze(ts, summary, recs, None, a.peak_bw_gbs)
+        if a.aiperf or a.guidellm:
+            try:
+                anchor = anchor_from_trace(ts)
+                dur_override = None if a.t_to is None else a.t_to - (a.t_from or 0.0)
+                if a.aiperf:
+                    imp = load_aiperf(a.aiperf, anchor, warmup_s=a.t_from, duration_s=dur_override)
+                else:
+                    imp = load_guidellm(
+                        a.guidellm, anchor, benchmark_index=a.benchmark_index,
+                        warmup_s=a.t_from, duration_s=dur_override,
+                    )
+            except (FileNotFoundError, ValueError, IndexError) as e:
+                print(f"infer-gpu: {e}", file=sys.stderr)
+                return 2
+            for w in imp.warnings:
+                print(f"warning: {w}", file=sys.stderr)
+            summary, recs = imp.summary, imp.records
+        info = model_info_from_args(
+            params_b=a.model_params_b,
+            active_params_b=a.active_params_b,
+            precision=a.precision,
+            weights=a.weights,
+        ) or None
+        res = analyze(ts, summary, recs, info, a.peak_bw_gbs, a.peak_tflops)
         if a.plot:
             from .plots import timeline
             timeline(ts, summary, recs, Path(a.plot), str(path))

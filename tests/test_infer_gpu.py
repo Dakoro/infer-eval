@@ -507,3 +507,306 @@ def test_campaign_records_a_remote_node(tmp_path, fake_nvml, monkeypatch):
     assert "[spark-2] Memory-bound (hardware counters)" in md
     lv = (root / "gpu_levels.csv").read_text()
     assert "hwr.spark-2.sm_active" in lv and "hw_remote" not in lv.splitlines()[0]
+
+
+# ---------------------------------------------------------------------------
+# SOTA load-generator importers (AIPerf, GuideLLM)
+# ---------------------------------------------------------------------------
+
+def _write_synthetic_gpu_trace(
+    tmp_path: Path,
+    *,
+    perf_at_start: float = 1000.0,
+    unix_at_start: float = 1_760_000_000.0,
+    duration_s: float = 12.0,
+    hz: int = 10,
+    idle_span: tuple[float, float] | None = None,
+) -> Path:
+    import json as _json
+    from infer_gpu.record import meta_path
+
+    trace_csv = tmp_path / "gpu_trace.csv"
+    header = "t,gpu,util_pct,mem_util_pct,sm_mhz,mem_mhz,power_w,energy_j,temp_c,mem_used_mib,clk_reasons"
+    rows = [header]
+    energy_j = 100.0
+    for i in range(int(duration_s * hz) + 1):
+        dt = i / hz
+        t_perf = perf_at_start + dt
+        is_idle = idle_span is not None and (idle_span[0] <= dt <= idle_span[1])
+        util = 2.0 if is_idle else 88.0
+        power = 25.0 if is_idle else 120.0
+        energy_j += power / hz
+        rows.append(
+            f"{t_perf:.4f},0,{util:.1f},{util / 2:.1f},2100,8000,{power:.1f},{energy_j:.3f},62,4096,0"
+        )
+    trace_csv.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    meta = {
+        "perf_at_start": perf_at_start,
+        "unix_at_start": unix_at_start,
+        "hz_requested": hz,
+        "hz_achieved": hz,
+        "devices": [
+            {
+                "index": 0,
+                "name": "Fake RTX 4090",
+                "memory_total_mib": 24576,
+                "power_limit_w": 450.0,
+                "max_sm_mhz": 2520,
+                "boost_sm_mhz": 2520,
+                "peak_mem_bw_gbs_est": 1008.0,
+            }
+        ],
+    }
+    meta_path(trace_csv).write_text(_json.dumps(meta), encoding="utf-8")
+    return trace_csv
+
+
+def test_aiperf_importer_phase_alignment_and_idle_in_flight(tmp_path):
+    import json as _json
+    import pytest
+    from infer_gpu.analysis import analyze
+    from infer_gpu.importers import anchor_from_trace, load_aiperf, model_info_from_args
+    from infer_gpu.trace import load_infer_gpu
+
+    perf0, unix0 = 5000.0, 1_760_000_000.0
+    # GPU idle gap at dt in [5.5, 7.5] while req-1 is decoding.
+    trace_csv = _write_synthetic_gpu_trace(
+        tmp_path, perf_at_start=perf0, unix_at_start=unix0, duration_s=12.0, hz=10, idle_span=(5.5, 7.5)
+    )
+
+    aiperf_dir = tmp_path / "aiperf"
+    aiperf_dir.mkdir()
+    # Req 1: prefill [2.0, 4.0] (2s), decode [4.0, 8.0] (4s) -> overlaps idle gap [5.5, 7.5]
+    # Req 2: prefill [8.0, 9.0] (1s), decode [9.0, 11.0] (2s)
+    recs = [
+        {
+            "metadata": {
+                "x_request_id": "req-1",
+                "request_start_ns": int((unix0 + 2.0) * 1e9),
+                "request_end_ns": int((unix0 + 8.0) * 1e9),
+                "benchmark_phase": "profiling",
+            },
+            "metrics": {
+                "time_to_first_token": {"value": 2000.0, "unit": "ms"},
+                "request_latency": {"value": 6000.0, "unit": "ms"},
+                "input_sequence_length": {"value": 512, "unit": "tokens"},
+                "output_sequence_length": {"value": 128, "unit": "tokens"},
+            },
+        },
+        {
+            "metadata": {
+                "x_request_id": "req-2",
+                "request_start_ns": int((unix0 + 8.0) * 1e9),
+                "request_end_ns": int((unix0 + 11.0) * 1e9),
+                "benchmark_phase": "profiling",
+            },
+            "metrics": {
+                "time_to_first_token": {"value": 1000.0, "unit": "ms"},
+                "request_latency": {"value": 3000.0, "unit": "ms"},
+                "input_sequence_length": {"value": 256, "unit": "tokens"},
+                "output_sequence_length": {"value": 64, "unit": "tokens"},
+            },
+        },
+    ]
+    (aiperf_dir / "profile_export_aiperf.jsonl").write_text(
+        "\n".join(_json.dumps(r) for r in recs) + "\n", encoding="utf-8"
+    )
+    (aiperf_dir / "profile_export.json").write_text(
+        _json.dumps({"input_config": {"loadgen": {"concurrency": 1}, "endpoint": {"model_names": ["demo-8b"]}}}),
+        encoding="utf-8",
+    )
+
+    ts = load_infer_gpu(trace_csv)
+    imp = load_aiperf(aiperf_dir, anchor_from_trace(ts))
+
+    assert not imp.warnings
+    assert imp.records is not None and len(imp.records) == 2
+    assert imp.summary["t0_perf"] == pytest.approx(perf0 + 2.0, abs=1e-3)
+    assert imp.summary["duration_s"] == pytest.approx(9.0, abs=1e-3)
+    assert imp.summary["system_out_tok_s"] == pytest.approx((128 + 64) / 9.0, rel=1e-3)
+    assert imp.summary["ttft_ms_p50"] == pytest.approx(1500.0, rel=1e-3)
+    assert imp.summary["tpot_ms_p50"] > 0
+
+    info = model_info_from_args(params_b=8.0, precision="q8_0")
+    res = analyze(ts, imp.summary, imp.records, info)
+    assert res["ph_prefill_share"] == pytest.approx(3.0 / 9.0, abs=0.05)
+    assert res["ph_decode_share"] == pytest.approx(6.0 / 9.0, abs=0.05)
+    assert res["idle_in_flight"] > 0.15
+    assert res["mbu"] is not None and 0.1 < res["mbu"] < 1.0
+
+
+def test_guidellm_importer_auto_selects_overlapping_sweep_benchmark(tmp_path):
+    import json as _json
+    import pytest
+    from infer_gpu.analysis import analyze
+    from infer_gpu.importers import anchor_from_trace, load_guidellm, model_info_from_args
+    from infer_gpu.trace import load_infer_gpu
+
+    perf0, unix0 = 2000.0, 1_760_100_000.0
+    trace_csv = _write_synthetic_gpu_trace(
+        tmp_path, perf_at_start=perf0, unix_at_start=unix0, duration_s=10.0, hz=10
+    )
+
+    # Benchmark 0 is stale; Benchmark 1 overlaps the GPU trace [unix0+1, unix0+9].
+    bm_path = tmp_path / "benchmarks.json"
+    bm_path.write_text(
+        _json.dumps(
+            {
+                "benchmarks": [
+                    {
+                        "args": {"strategy": {"type_": "synchronous", "streams": 1}},
+                        "run_stats": {"start_time": unix0 - 3600.0, "end_time": unix0 - 3590.0},
+                        "requests": {
+                            "successful": [
+                                {
+                                    "start_time": unix0 - 3600.0,
+                                    "first_token_time": unix0 - 3599.0,
+                                    "end_time": unix0 - 3595.0,
+                                    "prompt_tokens": 128,
+                                    "output_tokens": 32,
+                                }
+                            ]
+                        },
+                    },
+                    {
+                        "args": {"strategy": {"type_": "concurrent", "streams": 2}, "model": "moe-120b"},
+                        "run_stats": {"start_time": unix0 + 1.0, "end_time": unix0 + 9.0},
+                        "requests": {
+                            "successful": [
+                                {
+                                    "start_time": unix0 + 1.0,
+                                    "time_to_first_token_ms": 1500.0,
+                                    "end_time": unix0 + 5.0,
+                                    "prompt_tokens": 512,
+                                    "output_tokens": 100,
+                                },
+                                {
+                                    "start_time": unix0 + 5.0,
+                                    "first_token_time": unix0 + 6.5,
+                                    "last_token_time": unix0 + 8.9,
+                                    "end_time": unix0 + 9.0,
+                                    "prompt_tokens": 512,
+                                    "output_tokens": 100,
+                                },
+                            ],
+                            "errored": [
+                                {
+                                    "start_time": unix0 + 3.0,
+                                    "end_time": unix0 + 3.2,
+                                    "error": "503 Service Unavailable",
+                                }
+                            ],
+                        },
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ts = load_infer_gpu(trace_csv)
+    imp = load_guidellm(bm_path, anchor_from_trace(ts))
+
+    assert not imp.warnings
+    assert imp.summary["source"] == "guidellm"
+    assert imp.summary["concurrency"] == 2
+    assert imp.summary["ok_requests"] == 2
+    assert imp.summary["t0_perf"] == pytest.approx(perf0 + 1.0, abs=1e-3)
+
+    # Check MoE active_params_b step_bytes scaling without manifest.json
+    info = model_info_from_args(params_b=120.0, active_params_b=6.0, precision="q4_k_m")
+    assert info["step_bytes"] == pytest.approx(info["weights_bytes"] * 6.0 / 120.0)
+    res = analyze(ts, imp.summary, imp.records, info)
+    assert res["ph_prefill_share"] == pytest.approx(3.0 / 8.0, abs=0.08)
+    assert res["ph_decode_share"] == pytest.approx(5.0 / 8.0, abs=0.08)
+    assert res["mbu"] is not None and res["mbu"] > 0
+
+
+def test_cli_analyze_aiperf_plot_and_prefill_mfu(tmp_path, capsys):
+    import json as _json
+    from infer_gpu.cli import main as gpu_main
+
+    perf0, unix0 = 3000.0, 1_760_200_000.0
+    trace_csv = _write_synthetic_gpu_trace(
+        tmp_path, perf_at_start=perf0, unix_at_start=unix0, duration_s=8.0, hz=10
+    )
+    aiperf_jsonl = tmp_path / "profile_export_aiperf.jsonl"
+    aiperf_jsonl.write_text(
+        _json.dumps(
+            {
+                "metadata": {
+                    "request_start_ns": int((unix0 + 1.0) * 1e9),
+                    "request_end_ns": int((unix0 + 7.0) * 1e9),
+                },
+                "metrics": {
+                    "time_to_first_token": {"value": 1500.0, "unit": "ms"},
+                    "input_sequence_length": {"value": 256, "unit": "tokens"},
+                    "output_sequence_length": {"value": 128, "unit": "tokens"},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    plot_out = tmp_path / "timeline.png"
+    rc = gpu_main(
+        [
+            "analyze",
+            str(trace_csv),
+            "--from-aiperf",
+            str(aiperf_jsonl),
+            "--model-params-b",
+            "8",
+            "--precision",
+            "q4_k_m",
+            "--plot",
+            str(plot_out),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out = _json.loads(capsys.readouterr().out)
+    assert out["ph_prefill_share"] > 0.2
+    assert out["ph_decode_share"] > 0.6
+    assert out["mbu"] is not None and out["mbu"] > 0
+    assert plot_out.is_file() and plot_out.stat().st_size > 1000
+
+    # Prefill-only run (OSL=1) -> infers kind="prefill" and computes MFU with --peak-tflops
+    prefill_jsonl = tmp_path / "prefill.jsonl"
+    prefill_jsonl.write_text(
+        _json.dumps(
+            {
+                "metadata": {
+                    "request_start_ns": int((unix0 + 1.0) * 1e9),
+                    "request_end_ns": int((unix0 + 3.0) * 1e9),
+                },
+                "metrics": {
+                    "time_to_first_token": {"value": 1900.0, "unit": "ms"},
+                    "input_sequence_length": {"value": 4096, "unit": "tokens"},
+                    "output_sequence_length": {"value": 1, "unit": "tokens"},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc2 = gpu_main(
+        [
+            "analyze",
+            str(trace_csv),
+            "--aiperf",
+            str(prefill_jsonl),
+            "--model-params-b",
+            "8",
+            "--precision",
+            "fp8",
+            "--peak-tflops",
+            "200",
+            "--json",
+        ]
+    )
+    assert rc2 == 0
+    out2 = _json.loads(capsys.readouterr().out)
+    assert out2["prefill_tflops"] > 0
+    assert out2["mfu"] > 0
