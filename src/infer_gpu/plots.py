@@ -106,9 +106,11 @@ def timeline(ts: TraceSet, summary: dict, records: list[dict] | None, out: Path,
             ax.set_ylim(bottom=0)
         elif name == "clock":
             ax.plot(*series("sm_mhz"), color=S1, lw=1.2)
-            if dev.get("max_sm_mhz"):
-                ax.axhline(dev["max_sm_mhz"], color=MUTED, lw=1, ls="--")
-                ax.annotate(f"max {dev['max_sm_mhz']} MHz", (1, dev["max_sm_mhz"]),
+            ref_clock = dev.get("boost_sm_mhz") or dev.get("max_sm_mhz")
+            if ref_clock:
+                label = "boost" if dev.get("boost_sm_mhz") else "max"
+                ax.axhline(ref_clock, color=MUTED, lw=1, ls="--")
+                ax.annotate(f"{label} {ref_clock} MHz", (1, ref_clock),
                             xycoords=("axes fraction", "data"), ha="right", va="bottom", fontsize=7, color=INK_2)
             ax.set_ylabel("SM clock (MHz)", color=INK_2, fontsize=8)
         elif name == "activity":

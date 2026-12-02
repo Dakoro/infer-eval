@@ -93,8 +93,8 @@ def summarize(records: Iterable[dict], warmup_s: float, duration_s: float, slo: 
         **_stats("e2e_s", e2e),
         "system_out_tok_s": toks_in_window / duration_s,
         "system_req_s": done_in_window / duration_s,
-        "slo_attainment": (passed / len(ok)) if ok else None,
-        "offered_req_s": len(records) / (warmup_s + duration_s),
+        "slo_attainment": (passed / len(inwin)) if inwin else None,
+        "offered_req_s": len(inwin) / duration_s,
     }
     # Speeds a reader compares directly.
     if res["itl_ms_p50"]:

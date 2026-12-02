@@ -16,6 +16,12 @@ class ConfigError(ValueError):
     pass
 
 
+def _check_keys(d: dict, allowed: set[str], section: str) -> None:
+    unknown = set(d) - allowed
+    if unknown:
+        raise ConfigError(f"{section}: unknown option(s): {', '.join(sorted(unknown))}")
+
+
 def _as_list(v: Any) -> list:
     if v is None:
         return []
@@ -221,6 +227,8 @@ def _engine(name: str, d: dict | None) -> EngineSpec:
     if name not in ENGINES:
         raise ConfigError(f"unknown engine '{name}' (expected one of {ENGINES})")
     d = d or {}
+    _check_keys(d, {"mode", "url", "port", "image", "binary", "extra_args", "extra_body", "env",
+                    "ctx_per_slot", "slots", "parallel", "startup_timeout_s"}, f"engines.{name}")
     mode = d.get("mode", "launch")
     if mode not in ("launch", "attach"):
         raise ConfigError(f"engine {name}: mode must be launch or attach")
@@ -244,6 +252,7 @@ def _engine(name: str, d: dict | None) -> EngineSpec:
 
 def _gpu(d: Any) -> GpuOptions:
     d = d or {}
+    _check_keys(d, {"hz", "gpus", "gpm", "pcie", "kernels", "metrics", "remote"}, "gpu")
     k = d.get("kernels")
     if k is True:
         k = {}
@@ -255,6 +264,7 @@ def _gpu(d: Any) -> GpuOptions:
         kernels=isinstance(k, dict),
     )
     if isinstance(k, dict):
+        _check_keys(k, {"scenarios", "levels", "capture_s"}, "gpu.kernels")
         g.kernel_scenarios = [str(x) for x in _as_list(k.get("scenarios"))]
         g.kernel_levels = [str(x) for x in _as_list(k.get("levels"))]
         g.capture_s = float(k.get("capture_s", 5.0))
@@ -262,6 +272,7 @@ def _gpu(d: Any) -> GpuOptions:
     if m is True:
         m = {}
     if isinstance(m, dict):
+        _check_keys(m, {"scenarios", "levels", "capture_s", "hz", "set"}, "gpu.metrics")
         g.metrics = True
         g.metric_scenarios = [str(x) for x in _as_list(m.get("scenarios"))]
         g.metric_levels = [str(x) for x in _as_list(m.get("levels"))]
@@ -275,6 +286,7 @@ def _gpu(d: Any) -> GpuOptions:
             r = {"host": r}
         if not isinstance(r, dict) or not r.get("host"):
             raise ConfigError("gpu.remote entries need a host")
+        _check_keys(r, {"host", "workdir", "run", "gpus", "ssh_args"}, "gpu.remote")
         g.remote.append(RemoteNode(
             host=str(r["host"]), workdir=str(r.get("workdir", "~/infer-eval")),
             run=str(r.get("run", "uv run --no-sync infer-gpu")),
@@ -314,6 +326,8 @@ def load_campaign(path: str | Path) -> Campaign:
 
     m = data.get("measurement") or {}
     s = data.get("slo") or {}
+    _check_keys(m, set(Measurement.__dataclass_fields__), "measurement")
+    _check_keys(s, set(SLO.__dataclass_fields__), "slo")
     corpus = data.get("corpus")
     return Campaign(
         name=str(data.get("campaign", path.stem)),
@@ -321,8 +335,8 @@ def load_campaign(path: str | Path) -> Campaign:
         models=models,
         engines=engines,
         scenarios=scenarios,
-        measurement=Measurement(**{k: v for k, v in m.items() if k in Measurement.__dataclass_fields__}),
-        slo=SLO(**{k: v for k, v in s.items() if k in SLO.__dataclass_fields__}),
+        measurement=Measurement(**m),
+        slo=SLO(**s),
         gpu=_gpu(data.get("gpu")),
         corpus=str((base / corpus).resolve()) if corpus else None,
         api=str(data.get("api", "completions")),

@@ -93,6 +93,8 @@ async def _one(client: httpx.AsyncClient, spec: LoadSpec, rec: Record, prompt, t
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
+                if not data:
+                    continue
                 if data == "[DONE]":
                     break
                 chunk = json.loads(data)
@@ -156,7 +158,15 @@ async def closed_loop(spec: LoadSpec, concurrency: int, t0: float | None = None)
             await _one(client, spec, rec, spec.prompts[i % len(spec.prompts)], t0)
 
     async with _client(spec, concurrency) as client:
-        await asyncio.gather(*(user(client) for _ in range(concurrency)))
+        tasks = [asyncio.create_task(user(client)) for _ in range(concurrency)]
+        rem = max(0.0, stop_at - (time.perf_counter() - t0))
+        _, still = await asyncio.wait(tasks, timeout=rem + spec.drain_s)
+        for t in still:
+            t.cancel()
+        await asyncio.gather(*still, return_exceptions=True)
+    for r in records:
+        if r.status == "pending":
+            r.status = "incomplete"
     return records
 
 

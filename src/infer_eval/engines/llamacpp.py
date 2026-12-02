@@ -38,7 +38,7 @@ class LlamaCppAdapter(EngineAdapter):
             self._bin("llama-server"),
             "-m", os.path.expanduser(self.artifact.path),
             "--host", "127.0.0.1", "--port", str(self.port),
-            "-ngl", "99",
+            "-ngl", "999",
             "--parallel", str(slots),
             "-c", str(slots * ctx_per_slot),
             "--metrics",
@@ -57,7 +57,7 @@ class LlamaCppAdapter(EngineAdapter):
         return {k: t[k] for k in keys if k in t}
 
     def tokenize(self, text):
-        r = httpx.post(self.base_url + "/tokenize", json={"content": text}, timeout=120)
+        r = httpx.post(self.base_url + "/tokenize", json={"content": text, "add_special": False}, timeout=120)
         r.raise_for_status()
         return r.json()["tokens"]
 
@@ -91,7 +91,7 @@ class LlamaCppAdapter(EngineAdapter):
             raise EngineError(f"llama-batched-bench not found ({exe}); build it with "
                               "cmake --build <build-dir> --target llama-batched-bench")
         ctx = max(batches) * (prompt_tokens + output_tokens) + 256
-        argv = [exe, "-m", os.path.expanduser(self.artifact.path), "-ngl", "99", "-c", str(ctx),
+        argv = [exe, "-m", os.path.expanduser(self.artifact.path), "-ngl", "999", "-c", str(ctx),
                 "-npp", str(prompt_tokens), "-ntg", str(output_tokens),
                 "-npl", ",".join(str(b) for b in batches), *self.artifact.extra_args]
         log_path.parent.mkdir(parents=True, exist_ok=True)

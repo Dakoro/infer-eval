@@ -193,13 +193,27 @@ class Runner:
             warmup_s=warm, duration_s=dur, drain_s=meas.drain_s,
             request_timeout_s=meas.request_timeout_s, parse_timings=a.parse_timings,
         )
-        raw_b, before = a.scrape_metrics()
-        thr0 = gpu.throttle_counters()
         t_start = _dt.datetime.now().isoformat(timespec="seconds")
+        snaps: dict[str, Any] = {}
+        snap_lock = threading.Lock()
+        def snap(which: str) -> None:
+            with snap_lock:
+                if which in snaps:
+                    return
+                raw, parsed = a.scrape_metrics()
+                snaps[which] = (raw, parsed, gpu.throttle_counters())
         with gpu.Sampler(d / "gpu.csv", self.c.gpu, self.log) as sampler:
             # One clock for everything: request times are relative to t0 (perf_counter, i.e.
             # CLOCK_MONOTONIC), which the GPU recorder also uses for its samples.
             t0 = time.perf_counter()
+            if warm <= 0:
+                snap("before")
+            t_b = threading.Timer(warm, snap, ("before",)) if warm > 0 else None
+            t_a = threading.Timer(warm + dur, snap, ("after",))
+            for tm in (t_b, t_a):
+                if tm:
+                    tm.daemon = True
+                    tm.start()
             captures = [c for c in (self._kernel_capture(a, level, rep, warm, dur, d, t0),
                                     *self._metrics_capture(level, rep, warm, dur, d, t0)) if c]
             try:
@@ -208,10 +222,16 @@ class Runner:
                 else:
                     recs = asyncio.run(closed_loop(spec, level.concurrency or 1, t0=t0))
             finally:
+                for tm in (t_b, t_a):
+                    if tm:
+                        tm.cancel()
+                        tm.join()
+                snap("before")
+                snap("after")
                 for c in captures:
                     c.finish()
-        raw_a, after = a.scrape_metrics()
-        thr1 = gpu.throttle_counters()
+        raw_b, before, thr0 = snaps["before"]
+        raw_a, after, thr1 = snaps["after"]
 
         if raw_b is not None:
             (d / "server_metrics_before.prom").write_text(raw_b, encoding="utf-8")

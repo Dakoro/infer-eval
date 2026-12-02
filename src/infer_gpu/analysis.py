@@ -362,10 +362,13 @@ def analyze(ts: TraceSet, summary: dict, records: list[dict] | None, info: dict 
             st.update(phase_stats(tr, lo, hi, t0, ph))
         per_gpu.append(st)
     agg = aggregate_gpus(per_gpu)
-    dev0 = ts.device(min(ts.traces)) if ts.traces else {}
     # Per-GPU peak; with tensor parallelism every traced GPU reads its share of the weights,
     # so the roofline is the sum over the GPUs (local and remote nodes).
-    peak_bw = (peak_bw_gbs or dev0.get("peak_mem_bw_gbs_est") or 0) * max(1, len(ts.traces)) or None
+    if peak_bw_gbs:
+        peak_bw = peak_bw_gbs * max(1, len(ts.traces))
+    else:
+        bws = [ts.device(g).get("peak_mem_bw_gbs_est") for g in ts.traces]
+        peak_bw = sum(bws) if bws and all(bws) else None
     if peak_tflops:
         peak_tflops = peak_tflops * max(1, len(ts.traces))
     res: dict[str, Any] = {
@@ -453,7 +456,11 @@ def findings(r: dict, s: dict, source: str = "infer-gpu") -> list[str]:
     mbu = r.get("mbu")
     n = s.get("concurrency") or 0
     if mbu is not None:
-        if mbu >= 0.75:
+        if mbu > 1.05:
+            f.append(f"Weight-read bandwidth above the GPU peak ({mbu:.0%}): the weight size or peak "
+                     "bandwidth is wrong (MoE models read only their active experts: give --peak-bw-gbs "
+                     "and check the precision).")
+        elif mbu >= 0.75:
             f.append(f"Decode reads the weights at {mbu:.0%} of peak memory bandwidth (lower bound, KV cache "
                      "excluded): close to the roofline. Faster per-user decode needs fewer bytes per token "
                      "(quantisation, speculative decoding), not faster kernels.")
@@ -461,10 +468,6 @@ def findings(r: dict, s: dict, source: str = "infer-gpu") -> list[str]:
             f.append(f"Decode at only {mbu:.0%} of the bandwidth roofline with {n} user(s): per-token "
                      "overhead dominates (kernel launches, scheduling, sampling). CUDA graphs or a lighter "
                      "serving path should help more than quantisation.")
-        elif mbu > 1.05:
-            f.append(f"Weight-read bandwidth above the GPU peak ({mbu:.0%}): the weight size or peak "
-                     "bandwidth is wrong (MoE models read only their active experts: give --peak-bw-gbs "
-                     "and check the precision).")
 
     mr = r.get("mem_used_ratio")
     if mr is not None and mr > 0.95:

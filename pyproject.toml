@@ -22,7 +22,10 @@ infer-eval = "infer_eval.cli:main"
 infer-gpu = "infer_gpu.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "pytest>=8",
+    "infer-eval[gpu,plot]",
+]
 
 [build-system]
 requires = ["hatchling"]

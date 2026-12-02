@@ -42,11 +42,13 @@ class SglangAdapter(EngineAdapter):
         n = prom.delta(before, after, M + "time_to_first_token_seconds_count")
         # SGLang has no dedicated prefill histogram: TTFT minus queue time approximates it.
         prefill = (ttft - queue) if (ttft is not None and queue is not None) else None
+        if prefill is not None and prefill < 0:
+            prefill = None
         return {
             "srv_queue_ms": None if queue is None else queue * 1000,
             "srv_ttft_ms": None if ttft is None else ttft * 1000,
             "srv_prefill_ms": None if prefill is None else prefill * 1000,
-            "srv_prefill_tok_s": prom.ratio(pt, prefill * n) if (prefill and n) else None,
+            "srv_prefill_tok_s": prom.ratio(pt, prefill * n) if (prefill is not None and prefill > 0 and n) else None,
             "srv_decode_tok_s_per_seq": (1 / itl) if itl else None,
             "srv_prompt_tokens": pt,
             "srv_generated_tokens": prom.delta(before, after, M + "generation_tokens_total"),

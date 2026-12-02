@@ -95,8 +95,9 @@ class PromptPool:
         if len(self.ids) < n_tokens + count:
             raise RuntimeError(f"corpus too short: {len(self.ids)} tokens for prompts of {n_tokens}")
         out = []
+        headroom = min(max(16, n_tokens // 10), max(0, len(self.ids) - n_tokens - 1))
         for _ in range(count):
-            start = self.rng.randrange(0, len(self.ids) - n_tokens)
+            start = self.rng.randrange(0, len(self.ids) - n_tokens - headroom)
             want = n_tokens
             text, n = "", 0
             for _attempt in range(3):  # decode/encode is not always a round trip; correct the length
