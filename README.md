@@ -1,119 +1,98 @@
-# infer-eval
+# infer-gpu & infer-eval
 
-Banc d'évaluation d'inférence multi-moteurs : latence, débit, préremplissage et décodage, pour **llama.cpp**, **vLLM** et **SGLang**, sur n'importe quel modèle texte qu'ils savent servir.
+**Compagnon « boîte blanche » pour comprendre *pourquoi* un benchmark d'inférence LLM donne ces chiffres**, accompagné d'un banc multi-moteurs léger (`infer-eval`).
 
-Prototype du jalon 1 du document de conception *infer-eval — conception d'un banc d'évaluation multi-moteurs*.
+Les générateurs de charge spécialisés (**AIPerf**, **GuideLLM**, **vllm-bench**, **InferenceX**) excellent pour saturer un serveur et tracer des courbes de latence/débit. Ce dépôt ne cherche pas à les concurrencer : il apporte la couche de **diagnostic matériel GPU** qui explique ce qui se passe sous le capot — limite de bande passante mémoire (dense ou MoE), bridage thermique ou énergétique, GPU inactif entre requêtes, matérialisation intermédiaire de poids décompressés, occupation et vagues de noyaux CUDA — en particulier sur **stations de travail**, **DGX Spark** (1 à 2 nœuds) et **moteurs locaux ou quantifiés** (`llama.cpp`, `vLLM`, `SGLang`).
+
+Le dépôt regroupe deux paquets Python indépendants sous `src/` :
+- **`infer-gpu`** (`src/infer_gpu`, aucune dépendance vers `infer_eval`) : enregistrement NVML hors-GIL aligné sur l'horloge monotone, roofline dense/MoE, compteurs matériels Nsight Systems (GPU Metrics), analyse d'occupation/vagues Nsight Compute et collecte multi-nœuds SSH.
+- **`infer-eval`** (`src/infer_eval`) : banc d'évaluation tout-en-un léger pour orchestrer des campagnes reproductibles sur `llama.cpp`, `vLLM` et `SGLang`, câblé nativement avec `infer-gpu`.
 
 ## Installation
 
 ```bash
 cd infer-eval
-uv sync                 # httpx + pyyaml
-uv sync --extra hf      # en plus : tokenizers Hugging Face (tokenizer: hf:<repo>)
-uv sync --extra gpu --extra plot   # infer-gpu : enregistreur NVML et graphiques du rapport GPU
+uv sync --extra gpu --extra plot   # recommandé : infer-gpu (NVML) + graphiques + infer-eval
+uv sync --extra hf                 # optionnel : tokenizers Hugging Face (tokenizer: hf:<repo>)
+uv run infer-gpu --help
 uv run infer-eval --help
 ```
 
-Les moteurs ne sont **pas** installés dans cet environnement : ils tournent dans leurs propres binaires ou conteneurs.
+Les moteurs d'inférence ne sont **pas** installés dans cet environnement : ils tournent dans leurs propres binaires ou conteneurs.
 
-## Utilisation
+---
 
-```bash
-uv run infer-eval run examples/l1-bonsai.yaml --dry-run   # commandes de lancement et plan, sans rien exécuter
-uv run infer-eval check examples/l1-bonsai.yaml           # lance chaque moteur, envoie une requête, vérifie longueurs et métriques
-uv run infer-eval run examples/l1-bonsai.yaml             # la campagne ; relancer la même commande reprend là où elle s'est arrêtée
-uv run infer-eval report results/l1-bonsai                # recalcule summary.csv, levels.csv et report.md
-```
+## `infer-gpu` : diagnostic boîte blanche du GPU
 
-`--model` et `--engine` restreignent une campagne à certains modèles ou moteurs.
-
-## Fichiers de configuration
-
-- **Registre de modèles** (`examples/models.yaml`) : un modèle, ses poids par moteur (GGUF pour llama.cpp, dépôt Hugging Face pour vLLM et SGLang), leur précision et le tokenizer à utiliser (`server` ou `hf:<repo>`).
-- **Campagne** (`examples/l1-bonsai.yaml`, `examples/multi-engine.yaml`) : modèles, moteurs (`launch` ou `attach`), mesure, SLO et scénarios.
-
-| Scénario (`kind`) | Ce qu'il mesure |
-| --- | --- |
-| `prefill` | Un utilisateur, prompts de P tokens, 1 token généré : TTFT et vitesse de préremplissage (client et serveur) |
-| `decode` | Prompt court, sortie longue, N utilisateurs : délai entre tokens et vitesse de décodage |
-| `closed` | Boucle fermée, N utilisateurs simultanés : débit, latences, part des requêtes dans le SLO, capacité |
-| `open` | Arrivées de Poisson à chaque débit de `rates` (un seul générateur, débit réel vérifié) : capacité sous trafic aléatoire |
-| `native` | Micro-banc du moteur sans HTTP (`llama-batched-bench` dans ce prototype) : plafond S_PP / S_TG par taille de lot, et prédiction du débit en boucle fermée |
-
-Chaque palier dure `warmup_s` (exclu des mesures) puis `duration_s`, répété `repeats` fois ; avec `cool_below_c`, l'outil attend que le GPU refroidisse avant chaque palier.
-
-## Moteurs
-
-| | `launch` | `attach` | Données serveur lues |
-| --- | --- | --- | --- |
-| llama.cpp | `llama-server` local (`binary:` = dossier des binaires) ou `image:` Docker | URL d'un serveur lancé avec `--metrics` | `timings` de chaque réponse + compteurs `/metrics` |
-| vLLM | `vllm serve` local ou `image:` Docker (cache de préfixe désactivé) | URL | Histogrammes de préremplissage, décodage, file d'attente |
-| SGLang | `python -m sglang.launch_server` local ou `image:` (`--enable-metrics --disable-radix-cache`) | URL d'un serveur lancé avec ces deux options | TTFT, ITL, file d'attente (préremplissage ≈ TTFT − file) |
-
-SGLang n'expose pas d'endpoint de tokenisation : donne au modèle `tokenizer: hf:<repo>`.
-
-## Résultats
-
-```text
-results/<campagne>/
-  manifest.json            machine, GPU, pilote, campagne complète
-  summary.csv              une ligne par palier et répétition
-  levels.csv               médiane des répétitions par palier
-  native.csv               micro-bancs natifs
-  report.md                tableaux par modèle × moteur × scénario, capacité dans le SLO
-  <modèle>/<moteur>/<scénario>/
-    server.log
-    <palier>/r<n>/requests.jsonl, summary.json, server_metrics_{before,after}.prom,
-                 gpu_trace.csv + gpu_trace.meta.json (infer-gpu) ou gpu.csv (nvidia-smi, 1 Hz),
-                 kernels.json + kernels.nsys-rep (capture Nsight, si activée)
-  gpu-report.md, gpu_levels.csv, gpu_runs.csv, gpu_plots/   (infer-gpu report)
-```
-
-Une requête respecte le SLO si son TTFT **et** son délai moyen entre tokens tiennent les cibles. Un palier dont les sorties sont plus courtes que `max_tokens` est signalé : le moteur a ignoré `ignore_eos` ou `max_tokens`, et les chiffres ne sont pas comparables.
-
-## infer-gpu : comportement du GPU pendant l'inférence
-
-`infer-gpu` est livré dans le même dépôt (paquet `src/infer_gpu`, sans dépendance vers `infer_eval`). Il répond à la question que les latences seules ne tranchent pas : **pourquoi** un palier donne ces chiffres (limite de puissance, thermique, bande passante mémoire, GPU inactif faute de travail, etc.).
+`infer-gpu` s'utilise **autour de n'importe quel banc ou serveur** (AIPerf, `vllm bench`, `llama-batched-bench`, trafic réel) ou directement sur les résultats d'une campagne `infer-eval`.
 
 ```bash
-uv run infer-gpu info                                  # GPU, limites, bande passante crête estimée, métriques disponibles (GPM ?)
-uv run infer-gpu record -o trace.csv --hz 20 --duration 300        # enregistrement autonome (ex. trafic réel sur un vLLM de prod)
-uv run infer-gpu record -o trace.csv -- vllm bench latency ...     # ou autour d'une commande
-uv run infer-gpu analyze trace.csv --from 60 --plot trace.png      # fenêtre, diagnostic, chronogramme
-uv run infer-gpu report results/l1-bonsai [--peak-bw-gbs 273] [--peak-tflops 165]   # rapport de campagne
-uv run infer-gpu kernels results/.../kernels.nsys-rep              # temps GPU par catégorie de kernel
-uv run infer-gpu counters -d 10 -o gm                              # compteurs matériels (SM, tensor, DRAM) pendant 10 s, sur tout le système
-uv run infer-gpu metrics rapport.nsys-rep                          # mêmes chiffres depuis n'importe quel rapport nsys avec GPU Metrics
-uv run infer-gpu ncu run -o results/<c>/ncu/decode --skip 2000 --count 30 -- <commande>   # unités matérielles par kernel
-uv run infer-gpu ncu show results/<c>/ncu/decode.ncu-rep
+uv run infer-gpu info                                                 # GPU, limites, bande passante crête estimée, GPM
+uv run infer-gpu record -o trace.csv --hz 20 --duration 300           # enregistrement autonome (ex. trafic de prod)
+uv run infer-gpu record -o trace.csv -- vllm bench latency ...        # ou autour de n'importe quelle commande
+uv run infer-gpu analyze trace.csv --from 60 --plot trace.png         # fenêtre, diagnostic, chronogramme
+uv run infer-gpu counters -d 10 -o gm                                 # compteurs matériels (SM, tensor, DRAM) sur 10 s
+uv run infer-gpu metrics rapport.nsys-rep                             # synthèse depuis un rapport nsys avec GPU Metrics
+uv run infer-gpu kernels results/.../kernels.nsys-rep                 # temps GPU par catégorie de noyau CUDA
+uv run infer-gpu ncu run -o results/<c>/ncu/decode --skip 2000 --count 30 -- <commande>
+uv run infer-gpu ncu show results/<c>/ncu/decode.ncu-rep              # unités matérielles, occupation, ressource limitante, vagues
+uv run infer-gpu report results/l1-bonsai [--peak-bw-gbs 273] [--peak-tflops 165]
 ```
 
-### Intégration à infer-eval
+### Ce que mesure et diagnostique `infer-gpu`
 
-Avec l'extra `gpu` installé, chaque palier lance l'enregistreur NVML **dans un processus séparé** (pour ne pas disputer le GIL au client de charge) à `gpu.hz` Hz. Les échantillons et les requêtes partagent la même horloge (`perf_counter`, soit `CLOCK_MONOTONIC` sous Linux) : `summary.json` contient `t0_perf`, et chaque échantillon GPU se place exactement sur la chronologie des requêtes. Sans NVML, infer-eval retombe sur `nvidia-smi` à 1 Hz comme avant. `infer-gpu report` lit aussi les anciens `gpu.csv`, avec un alignement approximatif (±1 s).
+| Mesure | Source | Ce qu'elle tranche |
+| --- | --- | --- |
+| Puissance, énergie, J/token, tok/s par W | NVML (puissance instantanée, compteur d'énergie vérifié) | coût énergétique de chaque palier ; gain réel du batching |
+| Horloge SM, part du temps bridé (`sw_power_cap`, thermique, `hw_slowdown`) | NVML clock-event reasons | si le débit est limité par l'alimentation ou le refroidissement, pas par les noyaux |
+| Pente de température (°C/min) | NVML | si le régime thermique était stabilisé pendant le warmup |
+| Phases : attente du 1er token / décodage seul | requêtes × échantillons alignés au monotone (`CLOCK_MONOTONIC`) | puissance et activité GPU séparées entre préremplissage et décodage |
+| GPU inactif avec des requêtes en vol | NVML ou GPM | temps perdu hors GPU (HTTP, tokenisation, ordonnanceur, échantillonnage CPU) |
+| MBU (décodage), TFLOPS et MFU (préremplissage) | taille des poids (dense ou experts actifs MoE) × pas/s | distance au roofline : borne inférieure, cache KV exclu |
+| Temps GPU par catégorie (GEMM, attention, norm, comm...) | Nsight Systems (traces CUDA) | où part le temps, lancements/s, durée moyenne des noyaux |
+| SM actifs, tensor actifs, DRAM lecture/écriture, warps en vol | Nsight Systems GPU Metrics (~10 kHz, système entier) | compute- vs memory-bound mesuré ; détection de **matérialisation intermédiaire** (`dram_write ≥ 0,5 × dram_read`) |
+| % du pic par unité, occupation, ressource limitante, vagues | Nsight Compute (`infer-gpu ncu`) | verdict *memory-*, *compute-*, *occupancy-* ou *latency-bound* noyau par noyau |
 
-```yaml
-gpu:
-  hz: 20            # 20-50 Hz suffisent ; NVML moyenne l'utilisation sur 1/6 s à 1 s
-  gpus: [0]         # indices NVML (défaut : tous)
-  kernels:          # optionnel : capture Nsight Systems (moteurs lancés en local, pas en Docker)
-    scenarios: [prefill, decode]
-    levels: [P2048-O1-N1, P32-O512-N1, P32-O512-N16]   # défaut : tous les paliers des scénarios cités
-    capture_s: 5
-  metrics:          # optionnel : compteurs matériels Nsight Systems (GPU Metrics), tout moteur, Docker et attach compris
-    scenarios: [prefill, decode, sweep]
-    capture_s: 5    # dans la fenêtre de mesure, premier passage de chaque palier
-    hz: 10000
-    # set: ad10x    # jeu de métriques (nsys profile --gpu-metrics-set=help) ; défaut : le premier adapté au GPU
+La taille des poids vient du fichier GGUF (y compris découpé `-00001-of-0000N.gguf`) ou du cache Hugging Face s'ils sont locaux, sinon de `params_b` × précision. Pour les **modèles MoE**, renseigner `active_params_b` dans `examples/models.yaml` : les octets lus par pas de décodage sont pondérés par `active_params_b / params_b` (borne inférieure dès que plusieurs requêtes routent vers des experts distincts). La bande passante crête estimée par NVML (largeur de bus × horloge mémoire) convient aux GPU GDDR/HBM, mais pas à la mémoire unifiée LPDDR (DGX Spark / GB10) : passez alors `--peak-bw-gbs`.
+
+### Compteurs matériels (Nsight Systems & Nsight Compute)
+
+NVML indique *combien* le GPU travaille ; les compteurs matériels indiquent *quelles unités* travaillent :
+
+| Source | Ce qu'elle donne | Coût | RTX 4070 (AD104) | RTX PRO 6000 (GB202) | DGX Spark (GB10) |
+| --- | --- | --- | --- | --- | --- |
+| NVML GPM (`gpm_*`) | SM, tensor, DRAM | nul | non (Hopper+ datacenter) | à vérifier (`infer-gpu info`) | à vérifier |
+| Nsight Systems GPU Metrics (`infer-gpu counters`, `gpu.metrics`) | SM actifs, émission d'instructions, tensor, DRAM R/W, warps, PCIe (~10 kHz) | faible (moteur non tracé) | oui | oui | probable, à vérifier |
+| Nsight Compute (`infer-gpu ncu`) | par noyau : % du pic SM/mémoire/DRAM/L2/tensor, occupation th/ach, ressource limitante, vagues | très élevé (rejoue chaque noyau) | oui | oui | oui |
+
+Prérequis communs à `nsys` et `ncu` :
+- accès aux compteurs de performance : root, ou option pilote `NVreg_RestrictProfilingToAdminUsers=0` (sinon `ERR_NVGPUCTRPERM`) ;
+- aucun autre profileur actif : arrêter `dcgm-exporter` / DCGM pendant la capture (« Already under profiling ») ;
+- `nsys profile --gpu-metrics-devices=help` liste les GPU pris en charge.
+
+**Nsight Systems GPU Metrics :** capturés via une session `nsys` dédiée qui n'exécute qu'un `sleep` (sans instrumenter le moteur, compatible Docker et mode `attach`). Quand l'écriture DRAM atteint au moins la moitié de la lecture (lecture ≥ 15 % du pic), `infer-gpu` signale une **matérialisation intermédiaire** (poids décompressés en tampon avant un GEMM cuBLAS forcé sur un modèle quantifié).
+
+**Nsight Compute (`infer-gpu ncu`) :** ne jamais l'utiliser pour mesurer des latences (il sérialise le GPU). Appliquez-le à une commande courte et autonome, puis placez le `.ncu-rep` dans `results/<campagne>/ncu/` pour l'intégrer au rapport :
+
+```bash
+# Décodage llama.cpp à 1 utilisateur (sauter le préremplissage et le début du décodage)
+uv run infer-gpu ncu run -o results/l1-bonsai/ncu/decode-n1 --skip 2000 --count 30 -- \
+  ~/llama.cpp/build-cuda/bin/llama-batched-bench -m ~/models/Bonsai-8B.gguf -ngl 999 -c 4096 -npp 32 -ntg 256 -npl 1
+
+# Préremplissage (1 seul token généré)
+uv run infer-gpu ncu run -o results/l1-bonsai/ncu/prefill-2048 --count 30 -- \
+  ~/llama.cpp/build-cuda/bin/llama-batched-bench -m ~/models/Bonsai-8B.gguf -ngl 999 -c 4096 -npp 2048 -ntg 1 -npl 1
+
+# vLLM
+uv run infer-gpu ncu run -o results/x/ncu/vllm-decode --skip 5000 --count 30 -- \
+  vllm bench latency --model Qwen/Qwen3-1.7B --input-len 32 --output-len 256 --batch-size 1 --num-iters 1
 ```
 
-### Modèles MoE
+`--kernels` filtre les noyaux par expression régulière (GEMM et attention par défaut) ; `--skip` compte les lancements filtrés. `infer-gpu ncu show` lit aussi `Occupancy` et `LaunchStats` (`occ th/ach`, `blk/SM`, `limited by`, `waves`) et recalcule analytiquement les vagues depuis la grille, les blocs/SM et le nombre de SM (contournant notamment la virgule décimale `0,50` émise par `ncu 2025.4` sous locale française).
 
-Pour un modèle à experts (MoE), chaque token ne lit que les experts vers lesquels il est routé. Renseigner `active_params_b` dans le registre (`examples/models.yaml`) : le rapport calcule alors les octets lus par pas de décodage comme taille des poids × actifs / total, au lieu de la taille complète. Avec plusieurs utilisateurs, leurs tokens touchent des experts différents : le chiffre devient une borne inférieure. Les GGUF découpés (`-00001-of-0000N.gguf`) sont comptés en entier.
+### Multi-nœuds SSH (ex. deux DGX Spark en parallélisme de tenseurs)
 
-### Plusieurs nœuds (ex. deux DGX Spark en parallélisme de tenseurs)
-
-infer-eval tourne sur le nœud principal et se connecte au serveur en mode `attach` (le serveur multi-nœuds est lancé par sa propre recette). Les GPU des autres nœuds sont enregistrés par `ssh` :
+Sur une configuration à plusieurs nœuds (serveur lancé par sa propre recette en mode `attach`), les GPU distants sont enregistrés par `ssh` :
 
 ```yaml
 gpu:
@@ -121,87 +100,117 @@ gpu:
   remote: [{host: spark-2, workdir: ~/infer-eval}]   # options : run, gpus, ssh_args
 ```
 
-À chaque palier, `infer-gpu record --until-stdin-eof` est lancé sur le nœud distant ; il s'arrête quand la session ssh se ferme, puis sa trace est rapatriée en `gpu_trace.<hôte>.csv`. Les horloges monotones différant d'une machine à l'autre, les échantillons distants sont replacés sur l'horloge locale via l'heure système : les nœuds doivent être synchronisés en NTP (`chronyc tracking`, écart de quelques ms). Prérequis : connexion ssh par clé du nœud principal vers les autres (déjà en place après la configuration de cluster NVIDIA), et infer-eval installé sur chaque nœud (`uv sync --extra gpu`). Le rapport additionne puissance et énergie de tous les GPU, et prend la somme des bandes passantes crêtes pour le calcul de bande passante utilisée (`--peak-bw-gbs` s'entend par GPU).
+À chaque palier, `infer-gpu record --until-stdin-eof` tourne sur chaque nœud distant puis sa trace est rapatriée en `gpu_trace.<hôte>.csv` et replacée sur l'horloge locale via l'heure système (synchronisation NTP requise, `chronyc tracking` à quelques ms). Si `gpu.metrics` est actif, `infer-gpu counters --start-at` collecte aussi les GPU Metrics sur place et rapatrie le résumé et le `.nsys-rep`. Le rapport somme puissance, énergie et bande passante crête sur tous les GPU (`--peak-bw-gbs` s'entend par GPU).
 
-Si `gpu.metrics` est activé, les GPU Metrics Nsight sont aussi capturées sur chaque nœud distant : `infer-gpu counters` y est lancé par ssh au début du palier avec `--start-at` (heure système de début de la fenêtre de capture) ; il échantillonne, exporte et résume la capture sur place, puis le résumé (`gpu_metrics_summary.<hôte>.json`) et le rapport (`gpu_metrics.<hôte>.nsys-rep`) sont rapatriés. Le début réel de la collecte est daté par l'heure UTC de la session nsys, puis replacé sur l'horloge locale comme les traces NVML. Le rapport affiche une ligne par nœud dans le tableau des unités matérielles et préfixe les diagnostics distants par `[hôte]`. Prérequis supplémentaires sur le nœud distant : nsys dans le `PATH` et accès aux compteurs (section suivante). Les chronogrammes ne montrent que les GPU Metrics du nœud principal.
+Campagnes prêtes : `examples/spark-bonsai.yaml`, `examples/spark-gptoss120b.yaml` (1 Spark, llama.cpp), `examples/spark2-deepseek-v4-flash.yaml` (2 Spark, vLLM en `attach`).
 
-Campagnes prêtes : `examples/spark-bonsai.yaml` et `examples/spark-gptoss120b.yaml` (un Spark, llama.cpp), `examples/spark2-deepseek-v4-flash.yaml` (deux Spark, vLLM en attach).
+---
 
-### Quelles parties du GPU travaillent : les compteurs matériels
+## Étude de cas : optimisation CUDA `mul_mat_q` sur Bonsai-8B
 
-NVML dit *combien* le GPU travaille (puissance, horloges, taux d'occupation). Pour savoir *quelles unités* sont sollicitées, il faut les compteurs matériels, que seuls les outils Nsight lisent sur les GPU grand public et pro :
+Le dossier [`case-studies/mul_mat_q/`](case-studies/mul_mat_q/index.md) documente une utilisation complète de `infer-gpu` en conditions réelles sur un noyau quantifié (`mul_mat_q`, Q1_0 sur RTX 4070 Laptop) :
 
-| Source | Ce qu'elle donne | Coût | RTX 4070 (AD104) | RTX PRO 6000 (GB202) | DGX Spark (GB10) |
-| --- | --- | --- | --- | --- | --- |
-| NVML GPM (`gpm_*`) | SM, tensor, DRAM | nul | non (réservé Hopper+ datacenter) | à vérifier (`infer-gpu info`) | à vérifier |
-| Nsight Systems GPU Metrics (`gpu.metrics`, `infer-gpu counters`) | SM actifs, émission d'instructions, tensor actifs, DRAM lecture/écriture, warps en vol, PCIe, à ~10 kHz, sur tout le système | faible : le moteur n'est pas tracé | oui | oui | probable, à vérifier |
-| Nsight Compute (`infer-gpu ncu`) | par kernel : % du pic des SM, mémoire, DRAM, L2, tensor, occupation théorique et atteinte, ressource limitante, vagues, verdict compute/memory/occupancy/latency-bound | très élevé : rejoue chaque kernel | oui | oui | oui |
+- **Diagnostic initial :** à 16 utilisateurs en décodage, `infer-gpu ncu show` fait apparaître le passage de `mul_mat_q` de *balanced* à *occupancy-bound* — plafond à 2 blocs/SM (registres + mémoire partagée), occupation théorique 33 %, atteinte 17 %, parce que la grille stream-K ne lance que 36 blocs (0,5 vague) quand 72 empliraient les deux emplacements par SM.
+- **Itérations mesurées sous protocole verrouillé (`scripts/ab.sh`) :** alternance A/B et B/A, refroidissement contrôlé (`COOL_C`), horloge SM verrouillée (`-lgc`), traces NVML par run et compteurs d'attente `ncu` détaillés dans [`index.md`](case-studies/mul_mat_q/index.md), [`optim-mul_mat_q.md`](case-studies/mul_mat_q/optim-mul_mat_q.md) et [`optim-mul_mat_q-etape3.md`](case-studies/mul_mat_q/optim-mul_mat_q-etape3.md).
 
-Prérequis communs aux deux outils Nsight :
-- accès aux compteurs de performance : root, ou l'option du pilote `NVreg_RestrictProfilingToAdminUsers=0` ; sinon erreur `ERR_NVGPUCTRPERM` ;
-- aucun autre profileur ne doit les tenir : arrêter `dcgm-exporter` / le profilage DCGM pendant la campagne (« Already under profiling ») ;
-- `nsys profile --gpu-metrics-devices=help` liste les GPU pris en charge sur la machine.
+---
 
-Les GPU Metrics sont capturés dans la fenêtre de mesure de chaque palier, via une session nsys dédiée qui n'exécute qu'un `sleep` : le moteur n'est pas instrumenté. Diagnostic « matérialisation intermédiaire » : quand l'écriture DRAM atteint au moins la moitié de la lecture (lecture ≥ 15 % du pic), les données sont écrites puis relues — typiquement des poids décompressés dans un tampon avant un GEMM (cuBLAS forcé sur un modèle quantifié) — et le diagnostic « poids lus une fois par pas » n'est plus donné. Le début de la capture est placé sur la chronologie du palier au moment où `nsys start` rend la main (à quelques dixièmes de seconde près) ; le rapport donne donc les moyennes par palier et une courbe dans le chronogramme, pas d'attribution fine par phase.
+## `infer-eval` : banc multi-moteurs léger inclus
 
-Nsight Compute ne doit jamais servir à mesurer des latences : il sérialise le GPU. On l'applique à un programme court et autonome, et on place le rapport dans `results/<campagne>/ncu/` pour que `infer-gpu report` l'ajoute. Exemples :
+Lorsque vous n'avez pas besoin d'un orchestrateur externe, `infer-eval` fournit un banc autonome pour **llama.cpp**, **vLLM** et **SGLang** avec reprise sur interruption, enregistrement GPU hors-GIL intégré et rapport consolidé.
 
 ```bash
-# décodage llama.cpp à 1 utilisateur : sauter le préremplissage et le début du décodage
-uv run infer-gpu ncu run -o results/l1-bonsai/ncu/decode-n1 --skip 2000 --count 30 -- \
-  ~/llama.cpp/build-cuda/bin/llama-batched-bench -m ~/models/Bonsai-8B.gguf -ngl 99 -c 4096 -npp 32 -ntg 256 -npl 1
-# préremplissage : un seul token généré
-uv run infer-gpu ncu run -o results/l1-bonsai/ncu/prefill-2048 --count 30 -- \
-  ~/llama.cpp/build-cuda/bin/llama-batched-bench -m ~/models/Bonsai-8B.gguf -ngl 99 -c 4096 -npp 2048 -ntg 1 -npl 1
-# vLLM
-uv run infer-gpu ncu run -o results/x/ncu/vllm-decode --skip 5000 --count 30 -- \
-  vllm bench latency --model Qwen/Qwen3-1.7B --input-len 32 --output-len 256 --batch-size 1 --num-iters 1
+uv run infer-eval run examples/l1-bonsai.yaml --dry-run   # plan et commandes sans exécuter
+uv run infer-eval check examples/l1-bonsai.yaml           # démarre chaque moteur, vérifie requêtes et métriques
+uv run infer-eval run examples/l1-bonsai.yaml             # lance la campagne (relancer reprend au dernier palier)
+uv run infer-eval report results/l1-bonsai                # recalcule summary.csv, levels.csv et report.md
 ```
 
-`--kernels` change la sélection (expression régulière sur le nom des kernels ; par défaut, GEMM et attention). `--skip` compte les lancements qui correspondent au filtre.
+`--model` et `--engine` filtrent une campagne.
 
-`infer-gpu ncu show` (et la section Nsight Compute du rapport) lit aussi les sections Occupancy et LaunchStats :
+### Configuration et scénarios
 
-| Colonne | Source | Lecture |
-| --- | --- | --- |
-| `occ th/ach` | `sm__maximum_warps_per_active_cycle_pct` / `sm__warps_active` | occupation que permettent les ressources du lancement / occupation mesurée |
-| `blk/SM`, `limited by` | `launch__occupancy_limit_{registers,shared_mem,warps,blocks}` | blocs par SM : le plus petit des plafonds, et la ou les ressources qui le fixent ; `/ grid` si la grille a moins de blocs que les SM n'en accueilleraient |
-| `waves` | `launch__waves_per_multiprocessor` | moins de 1 : une partie des SM (ou des emplacements de blocs) reste vide |
+- **Registre de modèles (`examples/models.yaml`) :** poids par moteur (GGUF pour llama.cpp, repo HF pour vLLM/SGLang), précision, `active_params_b` pour les MoE et tokenizer (`server` ou `hf:<repo>`).
+- **Campagne (`examples/l1-bonsai.yaml`, `examples/multi-engine.yaml`) :** modèles, moteurs (`launch` ou `attach`), fenêtre de mesure (`warmup_s`, `duration_s`, `repeats`, `cool_below_c`), SLO (`ttft_ms`, `itl_ms`), bloc `gpu:` et scénarios :
 
-Verdicts : *memory-bound* / *compute-bound* quand un côté domine ; *occupancy-bound* quand aucune unité ne dépasse 60 % et que moins de 25 % des emplacements de warps sont occupés (trop peu de warps pour masquer la latence) ; *latency-bound* quand aucune unité ne dépasse 40 % alors que les warps sont là. Pour les kernels lourds (≥ 5 % du temps, `--min-share`) ou limités par l'occupation, une explication suit le tableau : forme du lancement, plafond de blocs par SM, écart théorique / atteint, nombre de blocs qu'il faudrait. Les résumés mis en cache à côté des `.ncu-rep` par une version antérieure sont recalculés. Les vagues sont recalculées à partir de la grille, des blocs par SM et du nombre de SM, et cette valeur remplace celle de ncu en cas de désaccord (ncu 2025.4 sous locale française écrit `0,50` avec une virgule décimale pour cette seule métrique, qui est aussi lue correctement). La mémoire partagée affichée est `launch__shared_mem_per_block` (dynamique + statique + réserve du pilote).
+| Scénario (`kind`) | Ce qu'il mesure |
+| --- | --- |
+| `prefill` | 1 utilisateur, prompts de `P` tokens, 1 token généré : TTFT et vitesse de préremplissage |
+| `decode` | Prompt court, sortie longue, `N` utilisateurs : ITL et vitesse de décodage |
+| `closed` | Boucle fermée, `N` utilisateurs simultanés : débit, latences, part dans le SLO, capacité |
+| `open` | Arrivées de Poisson à chaque débit de `rates` (générateur unique, débit offert vérifié) |
+| `native` | Micro-banc natif sans HTTP (`llama-batched-bench`) : plafond S_PP / S_TG et prédiction boucle fermée |
 
-Exemple (décodage à 16 utilisateurs, RTX 4070 Laptop, Bonsai-8B) : `mul_mat_q` passe de *balanced* à *occupancy-bound* — 2 blocs par SM au plus (registres et mémoire partagée), occupation théorique 33 %, atteinte 17 % parce que la grille stream-K n'a que 36 blocs (0,5 vague) quand 72 rempliraient les deux emplacements.
+### Moteurs pris en charge
 
-### Ce que mesure le rapport (`gpu-report.md`)
+| | `launch` | `attach` | Données serveur lues |
+| --- | --- | --- | --- |
+| **llama.cpp** | `llama-server` local (`binary:`) ou `image:` Docker | URL lancée avec `--metrics` | `timings` par réponse + `/metrics` |
+| **vLLM** | `vllm serve` local ou `image:` Docker (prefix cache désactivé) | URL | Histogrammes préremplissage, décodage, file |
+| **SGLang** | `python -m sglang.launch_server` ou `image:` (`--enable-metrics --disable-radix-cache`) | URL avec ces options | TTFT, ITL, file (`tokenizer: hf:<repo>` requis) |
 
-| Mesure | Source | Ce qu'elle dit |
-| --- | --- | --- |
-| Puissance, énergie, J/token, tok/s par W | NVML (puissance instantanée, compteur d'énergie) | coût énergétique de chaque palier ; effet du batching |
-| Horloge SM, part du temps bridé (`sw_power_cap`, thermique, `hw_slowdown`) | NVML clock-event reasons | si le débit est limité par la puissance ou le refroidissement, pas par les kernels |
-| Pente de température (°C/min) | NVML | si l'échauffement a atteint son régime pendant le warmup |
-| Phases : attente du 1er token / décodage seul | requêtes × échantillons alignés | puissance et activité du GPU pendant le préremplissage et le décodage |
-| GPU inactif avec des requêtes en vol | NVML ou GPM | temps passé hors GPU (HTTP, tokenisation, ordonnanceur, échantillonnage CPU) |
-| SM actifs, tensor cores, bande passante DRAM | GPM (Hopper et plus récents) | compute-bound ou memory-bound, mesuré et non déduit |
-| MBU (décodage), TFLOPS et MFU (préremplissage) | taille des poids × pas/s ; 2 × paramètres × tok/s | distance au plafond (roofline) : borne inférieure, cache KV exclu |
-| Temps GPU par catégorie (GEMM, attention, norm, communication...) | Nsight Systems (traces CUDA) | où part le temps, lancements/s, taille moyenne des kernels |
-| SM actifs, tensor actifs, DRAM, warps en vol, part des SM inactifs | Nsight Systems GPU Metrics | quelles unités travaillent, palier par palier ; compute- ou memory-bound mesuré |
-| % du pic par unité et par kernel, verdict | Nsight Compute | pourquoi un kernel donné va à cette vitesse |
+### Intégration `gpu:` dans une campagne
 
-La taille des poids vient du fichier GGUF ou du cache Hugging Face s'ils sont sur la machine, sinon de `params_b` × précision. La bande passante crête est estimée par NVML (largeur de bus × horloge mémoire), ce qui est juste pour GDDR6/6X et HBM mais pas pour la mémoire unifiée LPDDR (DGX Spark/GB10) : passer alors `--peak-bw-gbs`.
+Avec l'extra `gpu` installé, chaque palier lance l'enregistreur NVML dans un **processus dédié** (zéro contention GIL avec le client asyncio) partageant `time.perf_counter()` (`CLOCK_MONOTONIC`). Sans NVML, `infer-eval` retombe sur `nvidia-smi` à 1 Hz.
 
-La capture Nsight se fait dans les dernières secondes du warmup quand il est assez long (`warmup_s ≥ capture_s + 10`), pour que l'écriture du rapport nsys ne tombe pas dans la fenêtre mesurée ; sinon elle a lieu dans la fenêtre et le rapport le signale. Le serveur tourne sous `nsys launch` pendant tout le scénario : pour mesurer ce surcoût, comparer avec une campagne sans `kernels`.
+```yaml
+gpu:
+  hz: 20            # 20-50 Hz suffisent ; NVML moyenne l'utilisation sur 1/6 s à 1 s
+  gpus: [0]         # indices NVML (défaut : tous)
+  kernels:          # optionnel : capture Nsight Systems (moteurs locaux, hors Docker)
+    scenarios: [prefill, decode]
+    levels: [P2048-O1-N1, P32-O512-N1, P32-O512-N16]
+    capture_s: 5
+  metrics:          # optionnel : GPU Metrics Nsight Systems (tout moteur, Docker et attach compris)
+    scenarios: [prefill, decode, sweep]
+    capture_s: 5
+    hz: 10000
+    # set: ad10x    # défaut : premier jeu adapté au GPU (nsys profile --gpu-metrics-set=help)
+```
 
-## Tests
+Les captures `kernels` s'exécutent dans les dernières secondes du warmup si `warmup_s ≥ capture_s + 10` (afin de ne pas polluer la fenêtre mesurée par l'écriture du `.nsys-rep`) ; sinon elles ont lieu pendant la fenêtre et le rapport le signale.
+
+### Arborescence des résultats
+
+```text
+results/<campagne>/
+  manifest.json            machine, GPU, pilote, campagne figée
+  summary.csv              une ligne par palier et répétition
+  levels.csv               médiane des répétitions par palier
+  native.csv               micro-bancs natifs
+  report.md                tableaux par modèle × moteur × scénario, capacité SLO
+  gpu-report.md, gpu_levels.csv, gpu_runs.csv, gpu_plots/   (infer-gpu report)
+  ncu/                     rapports .ncu-rep optionnels agrégés par infer-gpu report
+  <modèle>/<moteur>/<scénario>/
+    server.log
+    <palier>/r<n>/requests.jsonl, summary.json, server_metrics_{before,after}.prom,
+                 gpu_trace.csv + gpu_trace.meta.json (ou gpu.csv),
+                 kernels.json + kernels.nsys-rep, gpu_metrics*.json
+```
+
+---
+
+## Organisation du dépôt et tests
+
+```text
+src/infer_gpu/           paquet de diagnostic matériel GPU (autonome)
+src/infer_eval/          banc d'évaluation multi-moteurs léger
+examples/                registre de modèles et campagnes YAML (workstation, 1–2 DGX Spark)
+scripts/                 outillage d'expériences contrôlées A/B (horloge verrouillée, refroidissement)
+case-studies/mul_mat_q/  étude CUDA Bonsai-8B Q1_0 (journaux et scripts dédiés)
+tests/                   tests unitaires et bout-en-bout (faux moteurs, fake NVML/nsys/ncu/ssh)
+```
+
+Le groupe `dev` inclut `infer-eval[gpu,plot]` : la suite complète passe directement sur un environnement neuf :
 
 ```bash
 uv run pytest -q
 ```
 
-Les tests lancent un faux serveur (`tests/mock_engine.py`) qui imite les trois moteurs (endpoints, timings, métriques Prometheus), en mode `attach` et en mode `launch`. Ceux d'infer-gpu remplacent NVML par un GPU simulé (`tests/fake_nvml/pynvml.py`), `nsys` et `ncu` par de faux CLI (`tests/fake_nsys.py`, `tests/fake_ncu.py`) : ils vérifient l'enregistrement, l'alignement des horloges, l'analyse et le câblage de la capture, mais pas les valeurs d'un vrai GPU.
+Les tests utilisent un faux serveur (`tests/mock_engine.py`) imitant les trois moteurs en modes `attach` et `launch`, ainsi que des simulateurs pour NVML (`tests/fake_nvml/pynvml.py`), `nsys`, `ncu` et `ssh`.
 
-## Limites du prototype
+## Limites connues
 
-- Micro-banc natif pour llama.cpp seulement ; `sglang.bench_one_batch` et `vllm bench latency` viennent au jalon 3.
-- Les noms de commandes et d'options de vLLM et SGLang suivent leur documentation actuelle : vérifier avec `infer-eval check` sur la version épinglée.
-- Pas encore de rapport HTML ni de commande `compare` (jalon 5).
-- infer-gpu : les chemins GPM (`nvmlGpmMetricsGet`), Nsight Systems (traces et GPU Metrics) et Nsight Compute n'ont été exécutés que contre des simulateurs ; les noms de métriques GPU Metrics varient selon la version de nsys et la puce, ils sont reconnus par motifs (`infer-gpu metrics` affiche la correspondance) ; à valider avec `infer-gpu info` puis une courte campagne sur le GPU cible. En multi-GPU, les chronogrammes ne montrent que le premier GPU (les tableaux agrègent tous les GPU).
+- **Générateur de charge `infer-eval` :** client Python `httpx` + `asyncio` adapté aux stations de travail et petits clusters (1–2 DGX Spark) ; pour saturer un cluster à très haute concurrence ou rejouer des traces agentiques, lancez `infer-gpu record` autour d'AIPerf ou `vllm-bench`.
+- **Micro-banc natif :** pris en charge pour `llama.cpp` uniquement (`llama-batched-bench`).
+- **Compteurs matériels :** NVML, Nsight Systems et Nsight Compute ont été validés sur RTX 4070 Laptop (AD104) ; les chemins GPM (`nvmlGpmMetricsGet`) et les jeux de métriques spécifiques à GB10 / GB202 restent à vérifier sur cible via `infer-gpu info` et `infer-gpu counters`. En multi-GPU, les chronogrammes tracent le premier GPU tandis que les tableaux agrègent l'ensemble.
