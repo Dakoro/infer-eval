@@ -979,3 +979,198 @@ def test_ncu_demangled_argv_and_unified_memory_bound(tmp_path):
     # Unified-memory GPU (e.g. GB10): dram_pct is None, memory_pct still classifies memory-bound
     assert ncu.bound({"sm_pct": 25.0, "memory_pct": 72.0, "dram_pct": None, "occupancy_pct": 60.0}) == "memory-bound"
     assert ncu.bound({"sm_pct": 55.0, "memory_pct": 36.0, "dram_pct": None, "occupancy_pct": 17.0}) == "occupancy-bound"
+
+
+# ---------------------------------------------------------------------------
+# Nsight Compute stalls / absolute cycles / diff & NVML mem-clock / pstate alerts
+# ---------------------------------------------------------------------------
+
+def test_ncu_stalls_scheduler_instructions_and_abs_cycles():
+    import pytest
+    from infer_gpu import ncu
+    from fake_ncu import RAW_MMQ
+
+    assert ncu.CACHE_VERSION >= 5
+    launches = ncu.parse_raw(RAW_MMQ)
+    assert len(launches) == 4
+    mmq = launches[0]
+    assert mmq["inst_executed"] == pytest.approx(2_000_000.0)
+    assert mmq["op_global_ld"] == pytest.approx(180_000.0)
+    assert mmq["op_shared_ld"] == pytest.approx(320_000.0)
+    assert mmq["op_shared_st"] == pytest.approx(64_000.0)
+    assert mmq["op_ldsm"] == pytest.approx(128_000.0)
+    assert mmq["bank_conflicts"] == pytest.approx(50_000.0)
+    assert mmq["sched_warps_eligible"] == pytest.approx(0.85)
+    assert mmq["sched_no_eligible_pct"] == pytest.approx(58.0)
+    # French decimal comma "3,20" on mio_throttle ratio -> 3.20 * 2_000_000 = 6_400_000 cycles
+    assert mmq["stall_ratios"]["mio_throttle"] == pytest.approx(3.20)
+    assert mmq["stall_cycles"]["mio_throttle"] == pytest.approx(6_400_000.0)
+    assert mmq["stall_cycles"]["long_scoreboard"] == pytest.approx(5_000_000.0)
+
+    # Multi-launch aggregation: instruction-weighted ratio and exact summed absolute cycles
+    l1 = dict(mmq, inst_executed=1_000_000.0, stall_ratios={"mio_throttle": 2.0},
+              stall_cycles={"mio_throttle": 2_000_000.0})
+    l2 = dict(mmq, inst_executed=3_000_000.0, stall_ratios={"mio_throttle": 4.0},
+              stall_cycles={"mio_throttle": 12_000_000.0})
+    agg = ncu.summarize([l1, l2])[0]
+    assert agg["inst_executed"] == pytest.approx(4_000_000.0)
+    assert agg["stall_cycles"]["mio_throttle"] == pytest.approx(14_000_000.0)
+    assert agg["stall_ratios"]["mio_throttle"] == pytest.approx(3.5)
+
+    notes = ncu.stall_notes(ncu.summarize(launches)[0])
+    assert any("bank_conflicts=50.0k" in n for n in notes)
+    assert any("mio_throttle 6.40M cyc" in n for n in notes)
+
+
+def test_ncu_diff_cli_table_and_json(tmp_path, monkeypatch, capsys):
+    import json as _json
+    import os as _os
+    import stat as _stat
+    import sys as _sys
+    import pytest
+    from infer_gpu import ncu
+    from infer_gpu.cli import main as gpu_main
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    ncu_bin = bindir / "ncu"
+    ncu_bin.write_text(
+        f"#!/bin/sh\nexec {_sys.executable} {Path(__file__).resolve().parent / 'fake_ncu.py'} \"$@\"\n",
+        encoding="utf-8",
+    )
+    ncu_bin.chmod(ncu_bin.stat().st_mode | _stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bindir}{_os.pathsep}{_os.environ['PATH']}")
+
+    ref_rep = tmp_path / "ref.ncu-rep"
+    new_rep = tmp_path / "new.ncu-rep"
+    ref_rep.write_text("FAKE_NCU_DATASET:mmq\n", encoding="utf-8")
+    new_rep.write_text("FAKE_NCU_DATASET:mmq_new\n", encoding="utf-8")
+
+    # Also verify --stalls adds WarpStateStats, SchedulerStats and InstructionStats to run_argv
+    argv_stalls = ncu.run_argv(tmp_path / "out", ["echo"], sections=ncu.SECTIONS + ncu.STALL_SECTIONS)
+    for sec in ("WarpStateStats", "SchedulerStats", "InstructionStats"):
+        assert sec in argv_stalls
+
+    rc = gpu_main(["ncu", "diff", str(ref_rep), str(new_rep)])
+    assert rc == 0
+    txt = capsys.readouterr().out
+    assert "mul_mat_q<(ggml_type)41, 16, false>" in txt
+    assert "96->80" in txt
+    assert "50.0k->5.0k" in txt
+    assert "mio_throttle -2.20M" in txt
+    assert "TOTAL" in txt
+
+    rc_json = gpu_main(["ncu", "diff", str(ref_rep), str(new_rep), "--json"])
+    assert rc_json == 0
+    payload = _json.loads(capsys.readouterr().out)
+    assert payload["ref_total_us"] == pytest.approx(980.0)
+    assert payload["new_total_us"] == pytest.approx(810.0)
+    assert payload["speedup"] == pytest.approx(980.0 / 810.0)
+
+    mmq_row = next(k for k in payload["kernels"] if k["name"].startswith("mul_mat_q<"))
+    assert mmq_row["delta_us_pct"] == pytest.approx((520.0 - 690.0) / 690.0 * 100.0)
+    assert mmq_row["delta_inst_pct"] == pytest.approx(-40.0)
+    assert mmq_row["ref_regs"] == 96 and mmq_row["new_regs"] == 80
+    assert mmq_row["ref_blocks_per_sm"] == 2 and mmq_row["new_blocks_per_sm"] == 3
+    assert mmq_row["delta_bank_conflicts_pct"] == pytest.approx(-90.0)
+
+    # mio_throttle ratio increased (3.20 -> 3.50), yet absolute stall cycles dropped (6.4M -> 4.2M)
+    mio = mmq_row["top_stall_deltas"][0]
+    assert mio["reason"] == "mio_throttle"
+    assert mio["ref_ratio"] == pytest.approx(3.20)
+    assert mio["new_ratio"] == pytest.approx(3.50)
+    assert mio["delta_cycles"] == pytest.approx(-2_200_000.0)
+    assert mio["delta_pct"] == pytest.approx(-34.375)
+    # "selected" must not crowd out real stall reasons in top_stall_deltas
+    assert all(d["reason"] != "selected" for d in mmq_row["top_stall_deltas"])
+
+
+def _trace_from_samples(samples: list[dict], device: dict | None = None):
+    from infer_gpu.trace import Trace, TraceSet
+
+    cols = list(samples[0].keys())
+    t = [s["t"] for s in samples]
+    data = {c: [s.get(c) for s in samples] for c in cols if c != "t"}
+    tr = Trace(gpu=0, t=t, cols=data)
+    meta = {"devices": [{"index": 0, **(device or {})}], "hz_requested": 10.0, "hz_achieved": 10.0}
+    return TraceSet(traces={0: tr}, meta=meta, source="infer-gpu", aligned=True)
+
+
+def test_window_stats_and_findings_mem_clock_drop_and_pstate():
+    import pytest
+    from infer_gpu.analysis import analyze, window_stats
+
+    # Active window with a transient mem_mhz drop (8001 -> 810 MHz) and P0 -> P8 -> P0 transition
+    samples = []
+    for i in range(20):
+        drop = i in (8, 9)
+        samples.append({
+            "t": 100.0 + i * 0.1,
+            "util_pct": 85.0,
+            "power_w": 110.0,
+            "sm_mhz": 2100.0,
+            "mem_mhz": 810.0 if drop else 8001.0,
+            "pstate": 8 if drop else 0,
+            "temp_c": 62.0,
+            "clk_reasons": 0,
+        })
+    ts = _trace_from_samples(samples, device={"max_sm_mhz": 2520, "max_mem_mhz": 8001, "power_limit_w": 140.0})
+    st = window_stats(ts.traces[0], 100.0, 102.0, ts.device(0))
+    assert st["mem_mhz_min"] == pytest.approx(810.0)
+    assert st["mem_mhz_values"] == [810, 8001]
+    assert st["mem_mhz_drop_share"] == pytest.approx(2 / 20)
+    assert st["pstate_values"] == [0, 8]
+    assert st["pstate_non_p0_share"] == pytest.approx(2 / 20)
+    assert st["pstate_transition_count"] == 2
+    assert [(tr["from"], tr["to"]) for tr in st["pstate_transitions"]] == [(0, 8), (8, 0)]
+
+    res = analyze(ts, {"warmup_s": 0.0, "duration_s": 2.0, "t0_perf": 100.0}, None)
+    assert any("Memory clock drop during active window" in m and "810 MHz" in m for m in res["findings"])
+    assert any("Non-P0 performance state during active window" in m and "P0, P8" in m for m in res["findings"])
+
+    # Unified-memory GPU (e.g. GB10: mem_mhz=None) at P0 -> no false positive
+    gb10_samples = [
+        {"t": 100.0 + i * 0.1, "util_pct": 80.0, "power_w": 55.0, "sm_mhz": 2400.0,
+         "mem_mhz": None, "pstate": 0, "temp_c": 60.0, "clk_reasons": 0}
+        for i in range(10)
+    ]
+    ts_gb10 = _trace_from_samples(gb10_samples, device={"max_sm_mhz": 3003, "max_mem_mhz": None})
+    res_gb10 = analyze(ts_gb10, {"warmup_s": 0.0, "duration_s": 1.0, "t0_perf": 100.0}, None)
+    assert "mem_mhz_min" not in res_gb10
+    assert not any("Memory clock drop" in m or "Non-P0" in m for m in res_gb10["findings"])
+
+    # Completely idle window at 810 MHz / P8 -> no active-window false positive
+    idle_samples = [
+        {"t": 100.0 + i * 0.1, "util_pct": 0.0, "power_w": 10.0, "sm_mhz": 210.0,
+         "mem_mhz": 810.0, "pstate": 8, "temp_c": 40.0, "clk_reasons": 0x1}
+        for i in range(10)
+    ]
+    ts_idle = _trace_from_samples(idle_samples, device={"max_sm_mhz": 2520, "max_mem_mhz": 8001})
+    res_idle = analyze(ts_idle, {"warmup_s": 0.0, "duration_s": 1.0, "t0_perf": 100.0}, None)
+    assert not any("Memory clock drop" in m or "Non-P0" in m or "despite locked clocks" in m
+                   for m in res_idle["findings"])
+
+
+def test_findings_idle_under_locked_clocks():
+    import pytest
+    from infer_gpu.analysis import analyze
+
+    # Clocks locked (-lgc -> app_clocks 0x2) with idle bit (0x1) firing on 25% of samples (0x3)
+    samples = []
+    for i in range(12):
+        samples.append({
+            "t": 200.0 + i * 0.1,
+            "util_pct": 60.0,
+            "power_w": 90.0,
+            "sm_mhz": 2100.0,
+            "mem_mhz": 8001.0,
+            "pstate": 0,
+            "temp_c": 58.0,
+            "clk_reasons": 0x3 if i in (3, 4, 5) else 0x2,
+        })
+    ts = _trace_from_samples(samples, device={"max_sm_mhz": 2520, "max_mem_mhz": 8001})
+    res = analyze(ts, {"warmup_s": 0.0, "duration_s": 1.2, "t0_perf": 200.0}, None)
+    assert res["clk_app_clocks_share"] == pytest.approx(1.0)
+    assert res["clk_idle_with_app_clocks_share"] == pytest.approx(3 / 12)
+    assert res["thr_any"] == pytest.approx(0.0)  # idle/app_clocks must not pollute thr_*
+    assert any("idle" in m and "0x1" in m and "app_clocks" in m for m in res["findings"])

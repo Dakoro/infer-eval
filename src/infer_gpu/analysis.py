@@ -70,6 +70,29 @@ def window_stats(tr: Trace, lo: float, hi: float, device: dict[str, Any]) -> dic
             out[f"{c}_p95"] = pct(v, 95)
     if present("sm_mhz"):
         out["sm_mhz_min"] = min(present("sm_mhz"))
+    mem_clks = [v for v in present("mem_mhz") if v > 0]
+    if mem_clks:
+        out["mem_mhz_min"] = min(mem_clks)
+        out["mem_mhz_max"] = max(mem_clks)
+        out["mem_mhz_values"] = sorted({int(round(v)) for v in mem_clks})
+        ref_mem = max(out["mem_mhz_max"], device.get("max_mem_mhz") or 0)
+        if ref_mem > 0:
+            out["mem_clock_ref_mhz"] = ref_mem
+            out["mem_clock_ratio_min"] = out["mem_mhz_min"] / ref_mem
+            out["mem_mhz_drop_share"] = sum(1 for v in mem_clks if v < 0.90 * ref_mem) / len(mem_clks)
+    pstate_pts = [(t, int(round(v))) for t, v in zip(ts, vals("pstate")) if v is not None]
+    if pstate_pts:
+        ps_only = [p for _, p in pstate_pts]
+        out["pstate_values"] = sorted(set(ps_only))
+        out["pstate_non_p0_share"] = sum(1 for p in ps_only if p != 0) / len(ps_only)
+        transitions: list[dict[str, Any]] = []
+        prev_p = pstate_pts[0][1]
+        for t_s, cur_p in pstate_pts[1:]:
+            if cur_p != prev_p:
+                transitions.append({"t": t_s, "from": prev_p, "to": cur_p})
+                prev_p = cur_p
+        out["pstate_transitions"] = transitions
+        out["pstate_transition_count"] = len(transitions)
     if present("temp_c"):
         out["temp_c_max"] = max(present("temp_c"))
         out["temp_c_end"] = present("temp_c")[-1]
@@ -114,6 +137,11 @@ def window_stats(tr: Trace, lo: float, hi: float, device: dict[str, Any]) -> dic
             out[f"thr_{name}"] = sum(1 for m in masks if m & bit[name]) / len(masks)
         any_bits = sum(bit[n] for n in LIMITING)
         out["thr_any"] = sum(1 for m in masks if m & any_bits) / len(masks)
+        out["clk_idle_share"] = sum(1 for m in masks if m & bit["idle"]) / len(masks)
+        out["clk_app_clocks_share"] = sum(1 for m in masks if m & bit["app_clocks"]) / len(masks)
+        out["clk_idle_with_app_clocks_share"] = (
+            sum(1 for m in masks if (m & bit["idle"]) and (m & bit["app_clocks"])) / len(masks)
+        )
 
     rx = present("gpm_pcie_rx_mibs") or present("pcie_rx_mibs")
     tx = present("gpm_pcie_tx_mibs") or present("pcie_tx_mibs")
@@ -301,13 +329,24 @@ def aggregate_gpus(per_gpu: list[dict]) -> dict[str, Any]:
         return {k: v for k, v in per_gpu[0].items() if k != "gpu"}
     out: dict[str, Any] = {"gpus": len(per_gpu)}
     keys = {k for g in per_gpu for k in g if k != "gpu"}
+    _max_keys = {
+        "mem_used_ratio", "mem_clock_ref_mhz", "mem_mhz_drop_share",
+        "pstate_non_p0_share", "pstate_transition_count",
+        "clk_idle_share", "clk_app_clocks_share", "clk_idle_with_app_clocks_share",
+    }
     for k in keys:
+        if k in ("mem_mhz_values", "pstate_values"):
+            out[k] = sorted({x for g in per_gpu for x in (g.get(k) or [])})
+            continue
+        if k == "pstate_transitions":
+            out[k] = [tr for g in per_gpu for tr in (g.get(k) or [])]
+            continue
         vals = [g[k] for g in per_gpu if isinstance(g.get(k), (int, float)) and not isinstance(g.get(k), bool)]
         if not vals:
             out[k] = next((g[k] for g in per_gpu if k in g), None)
         elif k in ("power_w_mean", "power_w_p95", "energy_j", "pcie_rx_mibs_mean", "pcie_tx_mibs_mean"):
             out[k] = sum(vals)
-        elif k.endswith("_max") or k.startswith("thr_") or k == "mem_used_ratio":
+        elif k.endswith("_max") or k.startswith("thr_") or k in _max_keys:
             out[k] = max(vals)
         elif k.endswith("_min"):
             out[k] = min(vals)
@@ -433,6 +472,52 @@ def findings(r: dict, s: dict, source: str = "infer-gpu") -> list[str]:
     if slope is not None and slope > 1.0:
         f.append(f"Temperature still rising by {slope:.1f} °C/min in the window: thermal steady state "
                  "was not reached during warmup, so longer runs may be slower.")
+
+    active = (
+        (r.get("util_pct_p95") or 0) >= 10
+        or (r.get("util_pct_mean") or 0) >= 5
+        or (r.get("gpm_sm_util_mean") or 0) >= 5
+        or (r.get("inflight_mean") or 0) > 0
+        or (s.get("system_req_s") or 0) > 0
+        or (s.get("system_out_tok_s") or 0) > 0
+        or (s.get("requests") or 0) > 0
+    )
+    mem_min = r.get("mem_mhz_min")
+    mem_ref = r.get("mem_clock_ref_mhz") or r.get("mem_mhz_max")
+    mem_drop = r.get("mem_mhz_drop_share") or 0.0
+    if active and mem_min is not None and mem_ref and (mem_drop > 0 or mem_min < 0.90 * mem_ref):
+        vals_str = ", ".join(str(v) for v in (r.get("mem_mhz_values") or []))
+        f.append(
+            f"Memory clock drop during active window: min {mem_min:.0f} MHz vs {mem_ref:.0f} MHz "
+            f"({mem_drop:.0%} of samples below 90% of reference; observed: [{vals_str}] MHz). "
+            "Transient memory downclocking biases memory-bound measurements even with SM clocks locked (-lgc)."
+        )
+    pstates = r.get("pstate_values") or []
+    non_p0 = r.get("pstate_non_p0_share") or 0.0
+    if active and non_p0 > 0:
+        ps_str = ", ".join(f"P{p}" for p in pstates)
+        n_tr = r.get("pstate_transition_count") or 0
+        non_p0_states = [p for p in pstates if p != 0]
+        hint = (
+            " (P2 is common under default CUDA Force-P2 policy on GeForce GPUs)"
+            if non_p0_states == [2]
+            else " (transitions to lower P-states such as P5/P8 indicate idle or power-saving dips)"
+        )
+        f.append(
+            f"Non-P0 performance state during active window: {non_p0:.0%} of samples outside P0 "
+            f"(observed: [{ps_str}], {n_tr} transition(s)){hint}."
+        )
+    app_clks = r.get("clk_app_clocks_share") or 0.0
+    idle_clk = r.get("clk_idle_share") or 0.0
+    idle_with_app = r.get("clk_idle_with_app_clocks_share") or 0.0
+    if app_clks > 0 and (idle_with_app > 0 or idle_clk > 0):
+        share = idle_with_app if idle_with_app > 0 else idle_clk
+        f.append(
+            f"Clock-event bit 'idle' (0x1) active in {share:.0%} of samples despite locked clocks "
+            f"('app_clocks' 0x2 in {app_clks:.0%}, e.g. nvidia-smi -lgc): indicates host-side launch "
+            "gaps or driver idle detection between bursts; locking SM clocks alone does not prevent "
+            "memory-clock or P-state drops during gaps."
+        )
 
     idle = r.get("idle_in_flight")
     if idle is not None and idle > 0.25 and (r.get("inflight_mean") or 0) >= 0.5:

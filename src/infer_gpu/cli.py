@@ -1,4 +1,4 @@
-"""Command line: infer-gpu info | record | analyze | report | kernels."""
+"""Command line: infer-gpu info | doctor | record | analyze | report | kernels."""
 
 from __future__ import annotations
 
@@ -21,6 +21,14 @@ def _print_stats(a: dict) -> None:
     print(f"energy  {f('energy_j')} J ({a.get('energy_source', '–')})")
     print(f"clock   {f('sm_mhz_mean', '{:.0f}')} MHz SM ({f('sm_clock_ratio', '{:.0%}')} of max), "
           f"min {f('sm_mhz_min', '{:.0f}')}")
+    if a.get("mem_mhz_min") is not None or a.get("pstate_values"):
+        mem_s = f"mem min {f('mem_mhz_min', '{:.0f}')} MHz" if a.get("mem_mhz_min") is not None else "mem –"
+        if a.get("mem_mhz_values"):
+            mem_s += " (seen: " + ",".join(str(v) for v in a["mem_mhz_values"]) + ")"
+        ps_s = ", ".join(f"P{p}" for p in a["pstate_values"]) if a.get("pstate_values") else "–"
+        tr_n = a.get("pstate_transition_count")
+        ps_tr = f" ({tr_n} transitions)" if tr_n else ""
+        print(f"memory  {mem_s};  pstate {ps_s}{ps_tr}")
     print(f"util    {f('util_pct_mean', '{:.0f}')} % NVML;  GPM: SM {f('gpm_sm_util_mean', '{:.0f}')} %, "
           f"tensor {f('gpm_tensor_mean', '{:.0f}')} %, DRAM BW {f('gpm_dram_bw_mean', '{:.0f}')} %")
     print(f"temp    max {f('temp_c_max', '{:.0f}')} °C, slope {f('temp_slope_c_per_min', '{:+.1f}')} °C/min")
@@ -40,6 +48,13 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("info", help="GPUs, their limits, and which metrics can be measured")
     p.add_argument("--gpus", help="NVML indices, e.g. 0,1 (default: all)")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("doctor", help="check NVML, Nsight permissions, clocks, and remote SSH nodes")
+    p.add_argument("--campaign", type=Path, help="campaign YAML to read gpu.remote nodes from")
+    p.add_argument("--remote", action="append", default=[], help="remote SSH host to check (repeatable)")
+    p.add_argument("--probe-s", type=float, default=2.0, help="NVML refresh/energy probe duration in seconds")
+    p.add_argument("--skew-warn-ms", type=float, default=50.0, help="clock skew warning threshold (ms)")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("record", help="sample NVML into a CSV until stopped (or around a command)")
@@ -108,6 +123,8 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--kernels", default=None, help="kernel-name regex (default: GEMM and attention kernels)")
     q.add_argument("--skip", type=int, default=0, help="matching launches to skip first (warmup, prefill...)")
     q.add_argument("--count", type=int, default=30, help="matching launches to profile")
+    q.add_argument("--stalls", action="store_true",
+                   help="also collect WarpStateStats, SchedulerStats and InstructionStats")
     q.add_argument("command", nargs=argparse.REMAINDER)
     q = nsub.add_parser("show", help="table of an .ncu-rep, with an occupancy reading of the heavy kernels")
     q.add_argument("rep")
@@ -115,6 +132,11 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--min-share", type=float, default=0.05,
                    help="explain the occupancy of kernels above this share of the time (default 0.05)")
     q.add_argument("--top", type=int, default=6, help="at most this many kernels explained")
+    q = nsub.add_parser("diff", help="compare two .ncu-rep reports kernel by kernel (with absolute stall cycles)")
+    q.add_argument("ref", help="reference .ncu-rep report (A)")
+    q.add_argument("new", help="candidate .ncu-rep report (B)")
+    q.add_argument("--top-stalls", type=int, default=3, help="top stall-cycle deltas per kernel (default 3)")
+    q.add_argument("--json", action="store_true")
 
     a = ap.parse_args(argv)
 
@@ -143,6 +165,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  measurable: {', '.join(ok)}" + (f"; not available: {', '.join(no)}" if no else ""))
             print(f"  GPM (SM / tensor / DRAM activity): {', '.join(g['gpm']) if g['gpm'] else 'not supported'}")
         return 0
+
+    if a.cmd == "doctor":
+        from .doctor import load_remotes_from_campaign, run_doctor
+        remotes = []
+        if a.campaign:
+            remotes.extend(load_remotes_from_campaign(a.campaign))
+        for h in a.remote:
+            remotes.append({"host": h})
+        report = run_doctor(remotes=remotes, probe_s=a.probe_s, skew_warn_ms=a.skew_warn_ms)
+        if a.json:
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            print(report.format_text())
+        return report.exit_code
 
     if a.cmd == "record":
         from .record import record
@@ -275,6 +311,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "ncu":
         from . import ncu
+        if a.ncu_cmd == "diff":
+            ref_res = ncu.load_report(Path(a.ref))
+            new_res = ncu.load_report(Path(a.new))
+            for label, rep_res in (("ref", ref_res), ("new", new_res)):
+                if rep_res.get("error"):
+                    print(f"{label}: {rep_res['error']}")
+                    return 1
+            diff = ncu.diff_reports(ref_res, new_res, top_stalls=a.top_stalls)
+            if a.json:
+                print(json.dumps(diff, indent=2))
+            else:
+                print(ncu.format_diff(diff))
+            return 0
         if a.ncu_cmd == "run":
             import subprocess
             if not ncu.available():
@@ -286,7 +335,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             out = Path(a.out)
             out.parent.mkdir(parents=True, exist_ok=True)
-            argv_ = ncu.run_argv(out, cmd, a.kernels or ncu.DEFAULT_REGEX, a.skip, a.count)
+            secs = (ncu.SECTIONS + ncu.STALL_SECTIONS) if a.stalls else None
+            argv_ = ncu.run_argv(out, cmd, a.kernels or ncu.DEFAULT_REGEX, a.skip, a.count, sections=secs)
             print("$ " + " ".join(argv_), file=sys.stderr)
             rc = subprocess.run(argv_).returncode
             rep = out.with_name(out.name + ".ncu-rep")
@@ -317,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
         min_share, top = getattr(a, "min_share", 0.05), getattr(a, "top", 6)
         detail = [k for k in res["kernels"] if k["share"] >= min_share or k["bound"] == "occupancy-bound"]
         for k in detail[:top]:
-            notes = ncu.occupancy_notes(k)
+            notes = ncu.occupancy_notes(k) + ncu.stall_notes(k)
             if notes:
                 print(f"\n{k['name'][:110]}  ({k['share']:.0%} of the time, {k['bound']})")
                 for n in notes:
