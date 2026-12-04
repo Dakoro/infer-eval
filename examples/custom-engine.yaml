@@ -1,0 +1,54 @@
+# Comparaison llama.cpp vs moteur d'inférence custom (adaptateur `generic`)
+# Un tokenizer Hugging Face partagé garantit des longueurs de prompts et des débits strictement comparables.
+campaign: custom-vs-llamacpp
+machine: workstation
+output_dir: results
+api: completions
+temperature: 0.0
+prompt_pool: 64
+
+measurement:
+  warmup_s: 30
+  duration_s: 60
+  repeats: 2
+  drain_s: 30
+
+slo:
+  ttft_ms: 500
+  itl_ms: 50
+  itl_p99_ms: 150
+  attainment: 0.95
+
+models:
+  qwen3-8b:
+    tokenizer: hf:Qwen/Qwen3-8B
+    params_b: 8.0
+    artifacts:
+      llamacpp:
+        path: ~/models/Qwen3-8B-Q4_K_M.gguf
+        precision: q4_k_m
+
+engines:
+  llamacpp:
+    mode: launch
+    port: 8081
+    binary: ~/llama.cpp/build-cuda/bin
+
+  # Moteur custom déjà démarré (mode attach).
+  # Par défaut, `generic` parle l'API OpenAI (/v1/completions, /health, /v1/models, /metrics).
+  # Décommentez les options ci-dessous pour un serveur REST/SSE non strictement OpenAI
+  # ou passez `mode: launch` avec `argv: [./my-server, --port, "{port}", --model, "{model}"]`.
+  generic:
+    mode: attach
+    url: http://127.0.0.1:8082
+    # health_path: /ready
+    # endpoint_path: /generate
+    # metrics_path: /metrics
+    # model_id: qwen3-8b
+    # request_fields: {prompt: input, max_tokens: limit, stream: stream}
+    # response_fields: {content: token, prompt_tokens: usage.in, completion_tokens: usage.out}
+
+scenarios:
+  - {name: prefill, kind: prefill, prompt_tokens: [128, 512, 2048]}
+  - {name: decode, kind: decode, output_tokens: [256], concurrency: [1, 4]}
+  - {name: sweep, kind: closed, prompt_tokens: 256, output_tokens: 128, concurrency: [1, 4, 8]}

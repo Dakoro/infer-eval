@@ -18,7 +18,7 @@ from typing import Any, Callable
 from . import __version__, analysis, gpu
 from .client import LoadSpec, Record, _client, _one, closed_loop, open_loop
 from .config import Campaign, EngineSpec, Model, Scenario
-from .engines import EngineAdapter, EngineError, make_adapter
+from .engines import ADAPTERS, EngineAdapter, EngineError, make_adapter
 from .prompts import FnTokenizer, HFTokenizer, PromptPool, synthetic_corpus
 
 
@@ -84,7 +84,7 @@ class Runner:
     def pairs(self):
         for m in self.models:
             for e in self.engines:
-                if e.mode == "launch" and e.name not in m.artifacts:
+                if e.mode == "launch" and getattr(ADAPTERS[e.name], "requires_artifact", True) and e.name not in m.artifacts:
                     self.log(f"skip {m.name} x {e.name}: no artifact for this engine in the registry")
                     continue
                 yield m, e
@@ -192,6 +192,9 @@ class Runner:
             extras={**a.request_extras(), **a.spec.extra_body},
             warmup_s=warm, duration_s=dur, drain_s=meas.drain_s,
             request_timeout_s=meas.request_timeout_s, parse_timings=a.parse_timings,
+            endpoint_path=a.endpoint_path(self.c.api),
+            build_body=a.body_builder(),
+            parse_chunk=a.chunk_parser(),
         )
         t_start = _dt.datetime.now().isoformat(timespec="seconds")
         snaps: dict[str, Any] = {}
@@ -397,7 +400,10 @@ class Runner:
                     p = [type("P", (), {"text": "Write a long story about a lighthouse.", "tokens": 0})()]
                 _, before = a.scrape_metrics()
                 spec = LoadSpec(a.base_url, a.model_id(), self.c.api, p, 16, 0.0,
-                                {**a.request_extras(), **e.extra_body}, 0, 0, 0, 120, a.parse_timings)
+                                {**a.request_extras(), **e.extra_body}, 0, 0, 0, 120, a.parse_timings,
+                                endpoint_path=a.endpoint_path(self.c.api),
+                                build_body=a.body_builder(),
+                                parse_chunk=a.chunk_parser())
                 rec = asyncio.run(_single(spec))
                 _, after = a.scrape_metrics()
                 if rec.status != "ok":

@@ -330,3 +330,130 @@ def test_report_shows_ttfo_and_extended_slo(tmp_path):
     assert "ITL p99 ≤ 100 ms" in out
     assert "TTFO p50 / p95" in out
     assert "420 / 510" in out
+
+
+CUSTOM_SERVER_SCRIPT = r'''
+import argparse, json, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/ready":
+            b = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def do_POST(self):
+        if self.path != "/generate":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        n_prompt = len(body["input"].split())
+        n_out = int(body["limit"])
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        for i in range(n_out):
+            if i:
+                time.sleep(0.002)
+            ev = {"tok": "w "}
+            self.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            self.wfile.flush()
+        end_ev = {"meta": {"in": n_prompt, "out": n_out}}
+        self.wfile.write(b"data: " + json.dumps(end_ev).encode() + b"\n\ndata: [DONE]\n\n")
+        self.wfile.flush()
+        self.close_connection = True
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--port", type=int, required=True)
+a = ap.parse_args()
+ThreadingHTTPServer(("127.0.0.1", a.port), H).serve_forever()
+'''
+
+
+def test_generic_adapter_attach_and_launch(tmp_path, monkeypatch):
+    srv_script = tmp_path / "custom_srv.py"
+    srv_script.write_text(CUSTOM_SERVER_SCRIPT, encoding="utf-8")
+    models = "custom-m:\n  tokenizer: server\n"
+    scen = "- {name: sweep, kind: closed, prompt_tokens: 32, output_tokens: 8, concurrency: [1]}\n"
+
+    # 1) Mode attach sur serveur custom (sans /v1/models, health=/ready, endpoint=/generate)
+    attach_dir = tmp_path / "attach"
+    attach_dir.mkdir()
+    port_attach = free_port()
+    proc = subprocess.Popen([sys.executable, str(srv_script), "--port", str(port_attach)])
+    try:
+        t0 = time.time()
+        while time.time() - t0 < 10:
+            if proc.poll() is not None:
+                raise RuntimeError(f"custom server exited with code {proc.returncode}")
+            try:
+                if httpx.get(f"http://127.0.0.1:{port_attach}/ready", timeout=1).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("custom server did not become ready")
+        engines_attach = (
+            f"generic:\n"
+            f"  mode: attach\n"
+            f"  url: http://127.0.0.1:{port_attach}\n"
+            f"  health_path: /ready\n"
+            f"  endpoint_path: /generate\n"
+            f"  model_id: custom-m\n"
+            f"  startup_timeout_s: 10\n"
+            f"  request_fields: {{prompt: input, max_tokens: limit, stream: stream}}\n"
+            f"  response_fields: {{content: tok, prompt_tokens: meta.in, completion_tokens: meta.out}}\n"
+        )
+        camp = load_campaign(write_campaign(attach_dir, engines_attach, scen, models))
+        r = Runner(camp, log=lambda m: None)
+        monkeypatch.setattr(r, "_pool", lambda a: r._pools.setdefault(
+            (a.model.name, a.spec.name), PromptPool(WS(), " ".join(f"w{i}" for i in range(4000)))))
+        root = r.run()
+        summ = json.loads(next(root.rglob("summary.json")).read_text())
+        assert summ["ok"] > 0 and summ["errors"] == 0
+        assert summ["mean_prompt_tokens"] == 32
+        assert summ["mean_output_tokens"] == 8
+        assert summ["output_length_ok"] is True
+    finally:
+        proc.terminate()
+        proc.wait()
+
+    # 2) Mode launch via argv + placeholder {port} sans artefact dans le registre
+    launch_dir = tmp_path / "launch"
+    launch_dir.mkdir()
+    port_launch = free_port()
+    engines_launch = (
+        f"generic:\n"
+        f"  mode: launch\n"
+        f"  port: {port_launch}\n"
+        f"  argv: ['{sys.executable}', '{srv_script}', '--port', '{{port}}']\n"
+        f"  health_path: /ready\n"
+        f"  endpoint_path: /generate\n"
+        f"  model_id: custom-m\n"
+        f"  startup_timeout_s: 15\n"
+        f"  request_fields: {{prompt: input, max_tokens: limit, stream: stream}}\n"
+        f"  response_fields: {{content: tok, prompt_tokens: meta.in, completion_tokens: meta.out}}\n"
+    )
+    camp2 = load_campaign(write_campaign(launch_dir, engines_launch, scen, models))
+    r2 = Runner(camp2, log=lambda m: None)
+    monkeypatch.setattr(r2, "_pool", lambda a: r2._pools.setdefault(
+        (a.model.name, a.spec.name), PromptPool(WS(), " ".join(f"w{i}" for i in range(4000)))))
+    root2 = r2.run()
+    summ2 = json.loads(next(root2.rglob("summary.json")).read_text())
+    assert summ2["ok"] > 0 and summ2["errors"] == 0
+    assert summ2["mean_output_tokens"] == 8
+    # Le serveur lancé a bien été arrêté
+    with pytest.raises(httpx.HTTPError):
+        httpx.get(f"http://127.0.0.1:{port_launch}/ready", timeout=1)

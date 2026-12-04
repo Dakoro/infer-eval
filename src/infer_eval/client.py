@@ -64,6 +64,9 @@ class LoadSpec:
     drain_s: float
     request_timeout_s: float
     parse_timings: Callable[[dict], dict | None]
+    endpoint_path: str | None = None
+    build_body: Callable[[LoadSpec, str], dict] | None = None
+    parse_chunk: Callable[[dict, str], tuple[str | None, str | None, dict | None]] | None = None
 
 
 def _body(spec: LoadSpec, prompt_text: str) -> dict:
@@ -83,12 +86,13 @@ def _body(spec: LoadSpec, prompt_text: str) -> dict:
 
 
 async def _one(client: httpx.AsyncClient, spec: LoadSpec, rec: Record, prompt, t0: float) -> Record:
-    path = "/v1/chat/completions" if spec.api == "chat" else "/v1/completions"
+    path = spec.endpoint_path or ("/v1/chat/completions" if spec.api == "chat" else "/v1/completions")
+    payload = spec.build_body(spec, prompt.text) if spec.build_body else _body(spec, prompt.text)
     rec.target_prompt_tokens = prompt.tokens
     rec.target_output_tokens = spec.max_tokens
     last = None
     try:
-        async with client.stream("POST", spec.base_url + path, json=_body(spec, prompt.text)) as r:
+        async with client.stream("POST", spec.base_url + path, json=payload) as r:
             if r.status_code != 200:
                 rec.status, rec.error = "error", f"http {r.status_code}: {(await r.aread())[:200]!r}"
                 return rec
@@ -102,33 +106,38 @@ async def _one(client: httpx.AsyncClient, spec: LoadSpec, rec: Record, prompt, t
                     break
                 chunk = json.loads(data)
                 now = time.perf_counter() - t0
-                choices = chunk.get("choices") or []
-                if choices:
-                    c = choices[0]
-                    if spec.api != "chat":
-                        content = c.get("text")
-                        reasoning = None
-                    else:
-                        delta = c.get("delta") or {}
-                        content = delta.get("content")
-                        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                    if content or reasoning:
-                        if rec.t_first is None:
-                            rec.t_first = now
+                if spec.parse_chunk is not None:
+                    content, reasoning, usage = spec.parse_chunk(chunk, spec.api)
+                else:
+                    content, reasoning = None, None
+                    choices = chunk.get("choices") or []
+                    if choices:
+                        c = choices[0]
+                        if spec.api != "chat":
+                            content = c.get("text")
                         else:
-                            rec.gaps_ms.append((now - last) * 1000)
-                        if content and rec.t_first_output is None:
-                            rec.t_first_output = now
-                        if reasoning:
-                            rec.reasoning_chunks += 1
-                        if content:
-                            rec.output_chunks += 1
-                        last = now
-                        rec.chunks += 1
-                usage = chunk.get("usage")
+                            delta = c.get("delta") or {}
+                            content = delta.get("content")
+                            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                    usage = chunk.get("usage")
+                if content or reasoning:
+                    if rec.t_first is None:
+                        rec.t_first = now
+                    else:
+                        rec.gaps_ms.append((now - last) * 1000)
+                    if content and rec.t_first_output is None:
+                        rec.t_first_output = now
+                    if reasoning:
+                        rec.reasoning_chunks += 1
+                    if content:
+                        rec.output_chunks += 1
+                    last = now
+                    rec.chunks += 1
                 if usage:
-                    rec.prompt_tokens = usage.get("prompt_tokens")
-                    rec.completion_tokens = usage.get("completion_tokens")
+                    if usage.get("prompt_tokens") is not None:
+                        rec.prompt_tokens = usage.get("prompt_tokens")
+                    if usage.get("completion_tokens") is not None:
+                        rec.completion_tokens = usage.get("completion_tokens")
                 t = spec.parse_timings(chunk)
                 if t:
                     rec.server = t

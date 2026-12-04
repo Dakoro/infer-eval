@@ -8,7 +8,7 @@ from typing import Any
 
 import yaml
 
-ENGINES = ("llamacpp", "vllm", "sglang")
+ENGINES = ("llamacpp", "vllm", "sglang", "generic")
 SCENARIO_KINDS = ("prefill", "decode", "closed", "open", "native")
 
 
@@ -63,6 +63,14 @@ class EngineSpec:
     ctx_per_slot: int | None = None
     slots: int | None = None  # max concurrent sequences; default = what the scenario needs
     startup_timeout_s: float = 900.0
+    # Generic/custom engine overrides
+    argv: list[str] = dc.field(default_factory=list)
+    health_path: str | None = None
+    endpoint_path: str | None = None
+    metrics_path: str | None = None
+    model_id: str | None = None
+    request_fields: dict[str, Any] = dc.field(default_factory=dict)
+    response_fields: dict[str, str] = dc.field(default_factory=dict)
 
 
 @dc.dataclass
@@ -230,7 +238,9 @@ def _engine(name: str, d: dict | None) -> EngineSpec:
         raise ConfigError(f"unknown engine '{name}' (expected one of {ENGINES})")
     d = d or {}
     _check_keys(d, {"mode", "url", "port", "image", "binary", "extra_args", "extra_body", "env",
-                    "ctx_per_slot", "slots", "parallel", "startup_timeout_s"}, f"engines.{name}")
+                    "ctx_per_slot", "slots", "parallel", "startup_timeout_s",
+                    "argv", "health_path", "endpoint_path", "metrics_path", "model_id",
+                    "request_fields", "response_fields"}, f"engines.{name}")
     mode = d.get("mode", "launch")
     if mode not in ("launch", "attach"):
         raise ConfigError(f"engine {name}: mode must be launch or attach")
@@ -249,6 +259,13 @@ def _engine(name: str, d: dict | None) -> EngineSpec:
         ctx_per_slot=d.get("ctx_per_slot"),
         slots=d.get("slots") or d.get("parallel"),
         startup_timeout_s=float(d.get("startup_timeout_s", 900)),
+        argv=[str(x) for x in _as_list(d.get("argv"))],
+        health_path=d.get("health_path"),
+        endpoint_path=d.get("endpoint_path"),
+        metrics_path=d.get("metrics_path"),
+        model_id=d.get("model_id"),
+        request_fields=dict(d.get("request_fields") or {}),
+        response_fields={str(k): str(v) for k, v in (d.get("response_fields") or {}).items()},
     )
 
 

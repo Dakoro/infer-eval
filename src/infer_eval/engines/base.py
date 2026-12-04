@@ -32,6 +32,7 @@ class EngineAdapter:
     default_port = 8000
     health_path = "/health"
     metrics_path = "/metrics"
+    requires_artifact = True
 
     def __init__(self, spec: EngineSpec, model: Model, artifact: Artifact | None):
         self.spec = spec
@@ -78,7 +79,7 @@ class EngineAdapter:
     def start(self, slots: int, ctx_per_slot: int, log_path: Path) -> list[str] | None:
         if not self.launches:
             return None
-        if self.artifact is None:
+        if self.requires_artifact and self.artifact is None:
             raise EngineError(f"model {self.model.name} has no artifact for {self.name}")
         argv = self.launch_argv(slots, ctx_per_slot)
         if self.wrap and not self.spec.image:
@@ -126,6 +127,8 @@ class EngineAdapter:
             try:
                 r = httpx.get(self.base_url + self.health_path, timeout=5)
                 if r.status_code == 200:
+                    if self._model_id is not None:
+                        return
                     r2 = httpx.get(self.base_url + "/v1/models", timeout=5)
                     if r2.status_code == 200 and r2.json().get("data"):
                         return
@@ -149,6 +152,18 @@ class EngineAdapter:
 
     def parse_timings(self, chunk: dict) -> dict | None:
         """Server-side per-request timings found in a response chunk, if the engine sends any."""
+        return None
+
+    def endpoint_path(self, api: str) -> str | None:
+        """Override the HTTP path used for inference requests (None = OpenAI default)."""
+        return None
+
+    def body_builder(self):
+        """Optional callable (spec, prompt_text) -> dict replacing the default OpenAI payload."""
+        return None
+
+    def chunk_parser(self):
+        """Optional callable (chunk, api) -> (content, reasoning, usage_dict) for custom SSE payloads."""
         return None
 
     # --------------------------------------------------------------- tokenizer
