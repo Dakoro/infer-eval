@@ -83,7 +83,8 @@ def available() -> bool:
 def run_argv(out: Path, command: list[str], kernel_regex: str = DEFAULT_REGEX, skip: int = 0,
              count: int = 20, sections: list[str] | None = None) -> list[str]:
     argv = ["ncu", "--target-processes", "all", "--graph-profiling", "node",
-            "--kernel-name", f"regex:{kernel_regex}", "--launch-skip", str(skip), "--launch-count", str(count)]
+            "--kernel-name-base", "demangled", "--kernel-name", f"regex:{kernel_regex}",
+            "--launch-skip", str(skip), "--launch-count", str(count)]
     for s in sections or SECTIONS:
         argv += ["--section", s]
     return argv + ["--export", str(out), "--force-overwrite", *command]

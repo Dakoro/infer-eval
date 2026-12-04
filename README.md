@@ -28,6 +28,7 @@ Les moteurs d'inférence ne sont **pas** installés dans cet environnement : ils
 
 ```bash
 uv run infer-gpu info                                                 # GPU, limites, bande passante crête estimée, GPM
+uv run infer-gpu doctor [--campaign examples/spark2-*.yaml]           # pré-vol NVML, permissions Nsight, DCGM, SSH/NTP
 uv run infer-gpu record -o trace.csv --hz 20 --duration 300           # enregistrement autonome (ex. trafic de prod)
 uv run infer-gpu record -o trace.csv -- vllm bench latency ...        # ou autour de n'importe quelle commande
 uv run infer-gpu analyze trace.csv --from 60 --plot trace.png         # fenêtre, diagnostic, chronogramme
@@ -61,9 +62,9 @@ NVML indique *combien* le GPU travaille ; les compteurs matériels indiquent *qu
 
 | Source | Ce qu'elle donne | Coût | RTX 4070 (AD104) | RTX PRO 6000 (GB202) | DGX Spark (GB10) |
 | --- | --- | --- | --- | --- | --- |
-| NVML GPM (`gpm_*`) | SM, tensor, DRAM | nul | non (Hopper+ datacenter) | à vérifier (`infer-gpu info`) | à vérifier |
-| Nsight Systems GPU Metrics (`infer-gpu counters`, `gpu.metrics`) | SM actifs, émission d'instructions, tensor, DRAM R/W, warps, PCIe (~10 kHz) | faible (moteur non tracé) | oui | oui | probable, à vérifier |
-| Nsight Compute (`infer-gpu ncu`) | par noyau : % du pic SM/mémoire/DRAM/L2/tensor, occupation th/ach, ressource limitante, vagues | très élevé (rejoue chaque noyau) | oui | oui | oui |
+| NVML GPM (`gpm_*`) | SM, tensor, DRAM | nul | non (Hopper+ datacenter) | à vérifier (`infer-gpu info`) | non (vérifié sur `sm_121`) |
+| Nsight Systems GPU Metrics (`infer-gpu counters`, `gpu.metrics`) | SM actifs, émission d'instructions, tensor, DRAM R/W, warps, PCIe (~10 kHz) | faible (moteur non tracé) | oui | oui | oui (`gb20b` : SM, tensor, warps ; pas de DRAM/PCIe) |
+| Nsight Compute (`infer-gpu ncu`) | par noyau : % du pic SM/mémoire/DRAM/L2/tensor, occupation th/ach, ressource limitante, vagues | très élevé (rejoue chaque noyau) | oui | oui | oui (48 SM ; `mem` OK, `DRAM` n/a) |
 
 Prérequis communs à `nsys` et `ncu` :
 - accès aux compteurs de performance : root, ou option pilote `NVreg_RestrictProfilingToAdminUsers=0` (sinon `ERR_NVGPUCTRPERM`) ;
@@ -213,4 +214,4 @@ Les tests utilisent un faux serveur (`tests/mock_engine.py`) imitant les trois m
 
 - **Générateur de charge `infer-eval` :** client Python `httpx` + `asyncio` adapté aux stations de travail et petits clusters (1–2 DGX Spark) ; pour saturer un cluster à très haute concurrence ou rejouer des traces agentiques, lancez `infer-gpu record` autour d'AIPerf ou `vllm-bench`.
 - **Micro-banc natif :** pris en charge pour `llama.cpp` uniquement (`llama-batched-bench`).
-- **Compteurs matériels :** NVML, Nsight Systems et Nsight Compute ont été validés sur RTX 4070 Laptop (AD104) ; les chemins GPM (`nvmlGpmMetricsGet`) et les jeux de métriques spécifiques à GB10 / GB202 restent à vérifier sur cible via `infer-gpu info` et `infer-gpu counters`. En multi-GPU, les chronogrammes tracent le premier GPU tandis que les tableaux agrègent l'ensemble.
+- **Compteurs matériels :** NVML, Nsight Systems et Nsight Compute ont été validés sur RTX 4070 Laptop (AD104) et DGX Spark (GB10 / `sm_121`, 48 SM : NVML ~10 Hz sans VRAM/PCIe/GPM → passer `--peak-bw-gbs 273`, `nsys` jeu `gb20b` sans compteurs DRAM/PCIe, `ncu` complet via `memory_pct`) ; les chemins GPM (`nvmlGpmMetricsGet`) et les métriques de RTX PRO 6000 (GB202) restent à vérifier sur cible via `infer-gpu doctor` et `infer-gpu counters`. En multi-GPU, les chronogrammes tracent le premier GPU tandis que les tableaux agrègent l'ensemble.

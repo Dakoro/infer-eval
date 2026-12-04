@@ -810,3 +810,172 @@ def test_cli_analyze_aiperf_plot_and_prefill_mfu(tmp_path, capsys):
     out2 = _json.loads(capsys.readouterr().out)
     assert out2["prefill_tflops"] > 0
     assert out2["mfu"] > 0
+
+
+# ---------------------------------------------------------------------------
+# infer-gpu doctor & hardened SSH remote recording
+# ---------------------------------------------------------------------------
+
+def test_doctor_local_and_json(tmp_path, monkeypatch, capsys):
+    import json as _json
+    import os as _os
+    import stat as _stat
+    import sys as _sys
+    from infer_gpu import doctor as _doctor
+    from infer_gpu.cli import main as gpu_main
+
+    tests_dir = Path(__file__).resolve().parent
+    monkeypatch.syspath_prepend(str(tests_dir / "fake_nvml"))
+    monkeypatch.delitem(_sys.modules, "pynvml", raising=False)
+
+    # Isolate host /proc so the test is deterministic everywhere
+    params = tmp_path / "nvidia_params"
+    params.write_text("RmProfilingAdminOnly: 0\n", encoding="utf-8")
+    fake_proc = tmp_path / "proc"
+    fake_proc.mkdir()
+    monkeypatch.setattr(_doctor, "_DEFAULT_PARAMS_PATH", params)
+    monkeypatch.setattr(_doctor, "_DEFAULT_PROC_ROOT", fake_proc)
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    nsys = bindir / "nsys"
+    nsys.write_text(f"#!/bin/sh\nexec {_sys.executable} {tests_dir / 'fake_nsys.py'} \"$@\"\n", encoding="utf-8")
+    nsys.chmod(nsys.stat().st_mode | _stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bindir}{_os.pathsep}{_os.environ['PATH']}")
+
+    rc = gpu_main(["doctor", "--probe-s", "0.15", "--json"])
+    assert rc == 0
+    out = _json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    by_name = {c["name"]: c for c in out["checks"]}
+    assert by_name["nvml"]["status"] == "ok"
+    assert "nvml_probe" in by_name
+    assert "clocks" in by_name
+    assert by_name["nsight_perms"]["status"] == "ok"
+    assert by_name["profiler_conflicts"]["status"] == "ok"
+    assert by_name["nsys"]["details"]["path"] == str(nsys)
+
+
+def test_doctor_detects_perf_perms_and_dcgm(tmp_path):
+    from infer_gpu.doctor import check_conflicting_profilers, check_nsight_and_perms
+
+    params = tmp_path / "params"
+    params.write_text("RmProfilingAdminOnly: 1\n", encoding="utf-8")
+    res = check_nsight_and_perms(params_path=params, euid=1000)
+    perms = next(c for c in res if c.name == "nsight_perms")
+    assert perms.status == "fail"
+    assert "ERR_NVGPUCTRPERM" in perms.summary
+
+    fake_proc = tmp_path / "proc"
+    p1 = fake_proc / "1234"
+    p1.mkdir(parents=True)
+    (p1 / "comm").write_text("dcgm-exporter\n", encoding="utf-8")
+    (p1 / "cmdline").write_text("/usr/bin/dcgm-exporter\x00", encoding="utf-8")
+    conflict = check_conflicting_profilers(proc_root=fake_proc)
+    assert conflict.status == "warn"
+    assert "dcgm-exporter" in conflict.summary
+
+
+def test_doctor_remote_campaign_and_clock_skew(tmp_path, monkeypatch, capsys):
+    import json as _json
+    import os as _os
+    import stat as _stat
+    import sys as _sys
+    from infer_gpu import doctor as _doctor
+    from infer_gpu.cli import main as gpu_main
+
+    tests_dir = Path(__file__).resolve().parent
+    monkeypatch.syspath_prepend(str(tests_dir / "fake_nvml"))
+    monkeypatch.delitem(_sys.modules, "pynvml", raising=False)
+
+    params = tmp_path / "nvidia_params"
+    params.write_text("RmProfilingAdminOnly: 0\n", encoding="utf-8")
+    fake_proc = tmp_path / "proc"
+    fake_proc.mkdir()
+    monkeypatch.setattr(_doctor, "_DEFAULT_PARAMS_PATH", params)
+    monkeypatch.setattr(_doctor, "_DEFAULT_PROC_ROOT", fake_proc)
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    ssh = bindir / "ssh"
+    ssh.write_text(
+        f"#!/bin/sh\nFAKE_SSH_PROG=ssh exec {_sys.executable} {tests_dir / 'fake_ssh.py'} \"$@\"\n",
+        encoding="utf-8",
+    )
+    ssh.chmod(ssh.stat().st_mode | _stat.S_IEXEC)
+
+    # Fake chronyc reporting 75 ms skew (> 50 ms warn threshold, < 200 ms fail threshold)
+    chronyc = bindir / "chronyc"
+    chronyc.write_text(
+        "#!/bin/sh\necho 'System time     : 0.075000000 seconds fast of NTP time'\n",
+        encoding="utf-8",
+    )
+    chronyc.chmod(chronyc.stat().st_mode | _stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bindir}{_os.pathsep}{_os.environ['PATH']}")
+
+    workdir = tmp_path / "work dir"
+    workdir.mkdir()
+    campaign = tmp_path / "camp.yaml"
+    campaign.write_text(
+        f"gpu:\n"
+        f"  remote:\n"
+        f"    - host: user@spark-2\n"
+        f"      workdir: \"{workdir}\"\n"
+        f"      run: \"{_sys.executable} -m infer_gpu\"\n",
+        encoding="utf-8",
+    )
+
+    rc = gpu_main(["doctor", "--campaign", str(campaign), "--probe-s", "0.1", "--json"])
+    assert rc == 0
+    out = _json.loads(capsys.readouterr().out)
+    by_name = {c["name"]: c for c in out["checks"]}
+    assert by_name["remote:user@spark-2:ssh"]["status"] == "ok"
+    assert by_name["remote:user@spark-2:ssh"]["details"]["infer_gpu"] is True
+    assert by_name["remote:user@spark-2:clock"]["status"] == "warn"
+    assert by_name["remote:user@spark-2:clock"]["details"]["offset_ms"] == 75.0
+
+
+def test_remote_ssh_quoting_and_error_propagation(tmp_path, monkeypatch):
+    import os as _os
+    import stat as _stat
+    from types import SimpleNamespace
+    from infer_eval.gpu import RemoteMetricsCapture, _RemoteRecorder, _quote_run, _quote_workdir
+
+    assert _quote_workdir("~") == "~"
+    assert _quote_workdir("~/my dir/infer-eval") == "~/'my dir/infer-eval'"
+    assert _quote_workdir("~alice/my dir") == "~alice/'my dir'"
+    assert _quote_workdir("/tmp/a; rm -rf /") == "'/tmp/a; rm -rf /'"
+    assert _quote_run("'/opt/my py/python' -m infer_gpu") == "'/opt/my py/python' -m infer_gpu"
+
+    # Failing ssh (rc=255, auth failure) -> error must be captured and logged cleanly
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    ssh = bindir / "ssh"
+    ssh.write_text("#!/bin/sh\necho 'Permission denied (publickey).' >&2\nexit 255\n", encoding="utf-8")
+    ssh.chmod(ssh.stat().st_mode | _stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bindir}{_os.pathsep}{_os.environ['PATH']}")
+
+    logs: list[str] = []
+    node = SimpleNamespace(host="user@bad-host", workdir="~/my dir", run="uv run infer-gpu", gpus=[0], ssh_args=[])
+    rec = _RemoteRecorder(node, tmp_path, 10.0, logs.append)
+    assert rec.start() is False
+    assert rec.error and "255" in rec.error and "Permission denied" in rec.error
+    assert any("Permission denied" in m for m in logs)
+
+    cap = RemoteMetricsCapture(node, tmp_path, 0.0, 0.0, 1.0, True, 1000, None, logs.append)
+    cap.finish()
+    assert cap.info.get("error") and "255" in cap.info["error"]
+    assert (tmp_path / "gpu_metrics.bad-host.json").exists()
+
+
+def test_ncu_demangled_argv_and_unified_memory_bound(tmp_path):
+    from infer_gpu import ncu
+
+    argv = ncu.run_argv(tmp_path / "rep", ["/tmp/test_gemm"])
+    i_base = argv.index("--kernel-name-base")
+    assert argv[i_base + 1] == "demangled"
+    assert i_base < argv.index("--kernel-name")
+
+    # Unified-memory GPU (e.g. GB10): dram_pct is None, memory_pct still classifies memory-bound
+    assert ncu.bound({"sm_pct": 25.0, "memory_pct": 72.0, "dram_pct": None, "occupancy_pct": 60.0}) == "memory-bound"
+    assert ncu.bound({"sm_pct": 55.0, "memory_pct": 36.0, "dram_pct": None, "occupancy_pct": 17.0}) == "occupancy-bound"
