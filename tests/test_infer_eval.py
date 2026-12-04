@@ -221,3 +221,112 @@ def test_launch_llamacpp_with_native(tmp_path):
     logs.clear()
     Runner(camp, log=logs.append).run()
     assert any("already done" in l for l in logs)
+
+
+def test_reasoning_stream_ttft_vs_ttfo(mock):
+    from dataclasses import asdict
+    from infer_eval.analysis import summarize
+    from infer_eval.client import closed_loop
+    from infer_eval.config import SLO
+
+    url = mock("vllm", itl_ms=10, reasoning_tokens=4)
+    pool = PromptPool(WS(), " ".join(f"w{i}" for i in range(2000)))
+    spec = LoadSpec(url, "m", "chat", pool.get(16, 10), 8, 0.0, {"ignore_eos": True},
+                    0.0, 0.3, 2.0, 10.0, lambda c: None)
+    recs = asyncio.run(closed_loop(spec, concurrency=1))
+    assert recs and all(r.status == "ok" for r in recs)
+    for r in recs:
+        assert r.reasoning_chunks == 4
+        assert r.output_chunks == 4
+        assert r.chunks == 8
+        assert r.t_first is not None and r.t_first_output is not None
+        assert r.t_first_output > r.t_first
+
+    raw = [asdict(r) for r in recs]
+    s_default = summarize(raw, 0.0, 0.3, SLO(ttft_ms=500, itl_ms=50), max_tokens=8)
+    assert s_default["ttfo_ms_p50"] > s_default["ttft_ms_p50"]
+    assert s_default["ttfo_ms_p99"] >= s_default["ttfo_ms_p50"]
+    assert s_default["slo_attainment"] == 1.0
+
+    # Strict TTFO target rejects requests whose thinking phase delays first output token
+    s_strict = summarize(raw, 0.0, 0.3, SLO(ttft_ms=500, itl_ms=50, ttfo_ms=20), max_tokens=8)
+    assert s_strict["slo_attainment"] == 0.0
+
+
+def test_non_reasoning_and_completions_compat(mock):
+    from dataclasses import asdict
+    from infer_eval.analysis import summarize
+    from infer_eval.client import closed_loop
+    from infer_eval.config import SLO
+
+    url = mock("vllm", itl_ms=2)
+    pool = PromptPool(WS(), " ".join(f"w{i}" for i in range(2000)))
+    for api in ("completions", "chat"):
+        spec = LoadSpec(url, "m", api, pool.get(16, 10), 6, 0.0, {"ignore_eos": True},
+                        0.0, 0.15, 2.0, 10.0, lambda c: None)
+        recs = asyncio.run(closed_loop(spec, concurrency=1))
+        assert recs and all(r.status == "ok" for r in recs)
+        for r in recs:
+            assert r.reasoning_chunks == 0
+            assert r.output_chunks == r.chunks == 6
+            assert r.t_first_output == r.t_first
+        s = summarize([asdict(r) for r in recs], 0.0, 0.15, SLO(ttft_ms=500, itl_ms=50), max_tokens=6)
+        assert "ttfo_ms_p50" not in s
+
+    # Legacy record without t_first_output / reasoning_chunks keys
+    legacy = [{"t_send": 0.0, "t_first": 0.01, "t_last": 0.05, "t_end": 0.05,
+               "gaps_ms": [10.0, 10.0, 10.0, 10.0], "chunks": 5, "completion_tokens": 5, "status": "ok"}]
+    s_leg = summarize(legacy, 0.0, 1.0, SLO(ttft_ms=50, itl_ms=20, ttfo_ms=50), max_tokens=5)
+    assert s_leg["slo_attainment"] == 1.0
+    assert "ttfo_ms_p50" not in s_leg
+
+
+def test_itl_spike_slo_attainment(mock):
+    from dataclasses import asdict
+    from infer_eval.analysis import summarize
+    from infer_eval.client import closed_loop
+    from infer_eval.config import SLO
+
+    url = mock("vllm", itl_ms=5, itl_spike_ms=100, itl_spike_at=4)
+    pool = PromptPool(WS(), " ".join(f"w{i}" for i in range(2000)))
+    spec = LoadSpec(url, "m", "chat", pool.get(16, 10), 16, 0.0, {"ignore_eos": True},
+                    0.0, 0.3, 2.0, 10.0, lambda c: None)
+    recs = asyncio.run(closed_loop(spec, concurrency=1))
+    assert recs and all(r.status == "ok" for r in recs)
+    raw = [asdict(r) for r in recs]
+
+    # Mean TPOT (~12 ms) passes default SLO, but per-request ITL p99 (~105 ms) fails itl_p99_ms=60
+    s_mean = summarize(raw, 0.0, 0.3, SLO(ttft_ms=500, itl_ms=50), max_tokens=16)
+    s_p99 = summarize(raw, 0.0, 0.3, SLO(ttft_ms=500, itl_ms=50, itl_p99_ms=60), max_tokens=16)
+    assert s_mean["slo_attainment"] == 1.0
+    assert s_p99["slo_attainment"] == 0.0
+
+
+def test_report_shows_ttfo_and_extended_slo(tmp_path):
+    from infer_eval import report
+
+    manifest = {
+        "campaign": {
+            "machine": "test",
+            "slo": {"ttft_ms": 500, "itl_ms": 50, "ttfo_ms": 1500, "itl_p99_ms": 100, "attainment": 0.95},
+            "scenarios": [{"name": "sweep"}],
+        },
+        "gpus": ["MockGPU"],
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    run_dir = tmp_path / "qwen3" / "vllm" / "sweep" / "P64-O16-N1" / "r1"
+    run_dir.mkdir(parents=True)
+    summary = {
+        "model": "qwen3", "precision": "fp8", "engine": "vllm", "scenario": "sweep", "kind": "closed",
+        "level": "P64-O16-N1", "prompt_tokens": 64, "output_tokens": 16, "concurrency": 1, "rate": None,
+        "system_out_tok_s": 50.0, "system_req_s": 3.0, "ttft_ms_p50": 40.0, "ttft_ms_p95": 60.0,
+        "ttfo_ms_p50": 420.0, "ttfo_ms_p95": 510.0, "itl_ms_p50": 15.0, "decode_tok_s_per_seq": 66.0,
+        "slo_attainment": 1.0, "output_length_ok": True,
+    }
+    (run_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    out = report.build(tmp_path).read_text(encoding="utf-8")
+    assert "TTFO ≤ 1500 ms" in out
+    assert "ITL p99 ≤ 100 ms" in out
+    assert "TTFO p50 / p95" in out
+    assert "420 / 510" in out

@@ -26,10 +26,13 @@ class Record:
     id: int
     t_send: float
     t_first: float | None = None
+    t_first_output: float | None = None
     t_last: float | None = None
     t_end: float | None = None
     gaps_ms: list[float] = field(default_factory=list)
     chunks: int = 0
+    reasoning_chunks: int = 0
+    output_chunks: int = 0
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     target_prompt_tokens: int | None = None
@@ -40,7 +43,7 @@ class Record:
 
     def to_json(self) -> str:
         d = asdict(self)
-        for k in ("t_send", "t_first", "t_last", "t_end"):
+        for k in ("t_send", "t_first", "t_first_output", "t_last", "t_end"):
             if d[k] is not None:
                 d[k] = round(d[k], 5)
         d["gaps_ms"] = [round(g, 3) for g in self.gaps_ms]
@@ -102,14 +105,24 @@ async def _one(client: httpx.AsyncClient, spec: LoadSpec, rec: Record, prompt, t
                 choices = chunk.get("choices") or []
                 if choices:
                     c = choices[0]
-                    text = c.get("text") if spec.api != "chat" else (c.get("delta") or {}).get("content")
-                    if spec.api == "chat" and not text:
-                        text = (c.get("delta") or {}).get("reasoning_content")
-                    if text:
+                    if spec.api != "chat":
+                        content = c.get("text")
+                        reasoning = None
+                    else:
+                        delta = c.get("delta") or {}
+                        content = delta.get("content")
+                        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                    if content or reasoning:
                         if rec.t_first is None:
                             rec.t_first = now
                         else:
                             rec.gaps_ms.append((now - last) * 1000)
+                        if content and rec.t_first_output is None:
+                            rec.t_first_output = now
+                        if reasoning:
+                            rec.reasoning_chunks += 1
+                        if content:
+                            rec.output_chunks += 1
                         last = now
                         rec.chunks += 1
                 usage = chunk.get("usage")

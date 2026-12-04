@@ -37,7 +37,8 @@ def decode(ids: list[int]) -> str:
     return " ".join(INV[i] for i in ids)
 
 
-def make_handler(flavor: str, model_id: str, prefill_tps: float, itl_ms: float):
+def make_handler(flavor: str, model_id: str, prefill_tps: float, itl_ms: float,
+                 reasoning_tokens: int = 0, itl_spike_ms: float = 0.0, itl_spike_at: int = 2):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -97,10 +98,18 @@ def make_handler(flavor: str, model_id: str, prefill_tps: float, itl_ms: float):
             t_prefill = n_prompt / prefill_tps
             time.sleep(t_prefill)
             t_first = time.perf_counter()
+            r_toks = int(body.get("mock_reasoning_tokens", reasoning_tokens)) if chat else 0
+            spike_ms = float(body.get("mock_itl_spike_ms", itl_spike_ms))
+            spike_at = int(body.get("mock_itl_spike_at", itl_spike_at))
             for i in range(n_out):
                 if i:
-                    time.sleep(itl_ms / 1000)
-                piece = {"delta": {"content": "tok "}} if chat else {"text": "tok "}
+                    delay_ms = itl_ms + (spike_ms if spike_ms > 0 and i == spike_at else 0.0)
+                    time.sleep(delay_ms / 1000)
+                if chat:
+                    field = "reasoning_content" if i < r_toks else "content"
+                    piece = {"delta": {field: "think " if field == "reasoning_content" else "tok "}}
+                else:
+                    piece = {"text": "tok "}
                 chunk = {"id": "x", "object": "chunk", "choices": [{"index": 0, **piece, "finish_reason": None}]}
                 try:
                     self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
@@ -172,8 +181,14 @@ def main():
     ap.add_argument("-m", "--model", "--model-path", dest="model", default="mock-model")
     ap.add_argument("--prefill-tps", type=float, default=20000)
     ap.add_argument("--itl-ms", type=float, default=2.0)
+    ap.add_argument("--reasoning-tokens", type=int, default=0)
+    ap.add_argument("--itl-spike-ms", type=float, default=0.0)
+    ap.add_argument("--itl-spike-at", type=int, default=2)
     a, _unknown = ap.parse_known_args()
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(a.flavor, a.model, a.prefill_tps, a.itl_ms))
+    srv = ThreadingHTTPServer(
+        ("127.0.0.1", a.port),
+        make_handler(a.flavor, a.model, a.prefill_tps, a.itl_ms, a.reasoning_tokens, a.itl_spike_ms, a.itl_spike_at),
+    )
     srv.daemon_threads = True
     srv.serve_forever()
 

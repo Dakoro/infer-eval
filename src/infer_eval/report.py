@@ -92,9 +92,15 @@ def build(root: Path, attainment: float | None = None) -> Path:
     md = [f"# infer-eval report — {root.name}", ""]
     if manifest:
         c = manifest.get("campaign", {})
+        slo_cfg = c.get("slo") or {}
+        slo_parts = [f"TTFT ≤ {slo_cfg.get('ttft_ms')} ms", f"ITL ≤ {slo_cfg.get('itl_ms')} ms"]
+        if slo_cfg.get("ttfo_ms") is not None:
+            slo_parts.append(f"TTFO ≤ {slo_cfg.get('ttfo_ms')} ms")
+        if slo_cfg.get("itl_p99_ms") is not None:
+            slo_parts.append(f"ITL p99 ≤ {slo_cfg.get('itl_p99_ms')} ms")
+        slo_parts.append(f"≥ {attainment:.0%} of requests")
         md += [f"Machine: {c.get('machine')} · GPUs: {manifest.get('gpus') or 'n/a'} · "
-               f"SLO: TTFT ≤ {c.get('slo', {}).get('ttft_ms')} ms, ITL ≤ {c.get('slo', {}).get('itl_ms')} ms, "
-               f"≥ {attainment:.0%} of requests", ""]
+               f"SLO: {', '.join(slo_parts)}", ""]
     md += ["Medians over repeats. Speeds in tok/s, latencies in ms unless stated.", ""]
 
     by: dict[tuple, list[dict]] = defaultdict(list)
@@ -120,6 +126,7 @@ def build(root: Path, attainment: float | None = None) -> Path:
                   _n(r.get("timings_prefill_tok_s_p50") or r.get("srv_prefill_tok_s"))] for r in rows]))
         elif kind in ("decode", "closed"):
             rows.sort(key=lambda r: (r["prompt_tokens"], r["output_tokens"], r["concurrency"] or 0))
+            show_ttfo = any(r.get("ttfo_ms_p50") is not None for r in rows)
             body, cap = [], None
             for r in rows:
                 pred, ratio, share = "–", "–", "–"
@@ -133,34 +140,49 @@ def build(root: Path, attainment: float | None = None) -> Path:
                 att = r.get("slo_attainment")
                 if att is not None and att >= attainment:
                     cap = r
-                body.append([
+                row = [
                     f"P{r['prompt_tokens']}/O{r['output_tokens']}", str(r["concurrency"]),
                     _n(r.get("system_out_tok_s"), "{:.1f}"), _n(r.get("system_req_s"), "{:.2f}"),
                     f"{_n(r.get('ttft_ms_p50'))} / {_n(r.get('ttft_ms_p95'))}",
+                ]
+                if show_ttfo:
+                    row.append(f"{_n(r.get('ttfo_ms_p50'))} / {_n(r.get('ttfo_ms_p95'))}")
+                row += [
                     _n(r.get("itl_ms_p50"), "{:.1f}"), _n(r.get("decode_tok_s_per_seq")),
-                    _n(None if att is None else att * 100, "{:.0f} %"), pred, ratio, share])
-            md.append(_table(["Shape", "Users", "Output tok/s", "Req/s", "TTFT p50 / p95", "ITL p50",
-                              "Tok/s per user", "In SLO", "Predicted", "Measured / predicted",
-                              "Prefill share"], body))
+                    _n(None if att is None else att * 100, "{:.0f} %"), pred, ratio, share,
+                ]
+                body.append(row)
+            hdr = ["Shape", "Users", "Output tok/s", "Req/s", "TTFT p50 / p95"]
+            if show_ttfo:
+                hdr.append("TTFO p50 / p95")
+            hdr += ["ITL p50", "Tok/s per user", "In SLO", "Predicted", "Measured / predicted", "Prefill share"]
+            md.append(_table(hdr, body))
             if kind == "closed":
                 md += ["", f"Capacity within the SLO: "
                            + (f"{cap['concurrency']} users, {cap['system_req_s']:.2f} req/s" if cap
                               else "no level meets it")]
         elif kind == "open":
             rows.sort(key=lambda r: r["rate"])
+            show_ttfo = any(r.get("ttfo_ms_p50") is not None for r in rows)
             cap = None
             body = []
             for r in rows:
                 att = r.get("slo_attainment")
                 if att is not None and att >= attainment:
                     cap = r
-                body.append([_n(r["rate"], "{:g}"), _n(r.get("offered_req_s"), "{:.2f}"),
-                             _n(r.get("system_req_s"), "{:.2f}"),
-                             f"{_n(r.get('ttft_ms_p50'))} / {_n(r.get('ttft_ms_p95'))}",
-                             f"{_n(r.get('itl_ms_p50'), '{:.1f}')} / {_n(r.get('itl_ms_p95'), '{:.1f}')}",
-                             _n(None if att is None else att * 100, "{:.0f} %"), _n(r.get("incomplete"))])
-            md.append(_table(["Target req/s", "Real req/s", "Completed req/s", "TTFT p50 / p95",
-                              "ITL p50 / p95", "In SLO", "Unfinished"], body))
+                row = [_n(r["rate"], "{:g}"), _n(r.get("offered_req_s"), "{:.2f}"),
+                       _n(r.get("system_req_s"), "{:.2f}"),
+                       f"{_n(r.get('ttft_ms_p50'))} / {_n(r.get('ttft_ms_p95'))}"]
+                if show_ttfo:
+                    row.append(f"{_n(r.get('ttfo_ms_p50'))} / {_n(r.get('ttfo_ms_p95'))}")
+                row += [f"{_n(r.get('itl_ms_p50'), '{:.1f}')} / {_n(r.get('itl_ms_p95'), '{:.1f}')}",
+                        _n(None if att is None else att * 100, "{:.0f} %"), _n(r.get("incomplete"))]
+                body.append(row)
+            hdr = ["Target req/s", "Real req/s", "Completed req/s", "TTFT p50 / p95"]
+            if show_ttfo:
+                hdr.append("TTFO p50 / p95")
+            hdr += ["ITL p50 / p95", "In SLO", "Unfinished"]
+            md.append(_table(hdr, body))
             md += ["", "Capacity within the SLO: "
                        + (f"{cap['offered_req_s']:.2f} req/s" if cap else "no rate meets it")]
         md.append("")

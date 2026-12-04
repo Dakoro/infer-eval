@@ -37,6 +37,12 @@ def _token_times(r: dict) -> list[float]:
     return out
 
 
+def _t_first_output(r: dict) -> float | None:
+    if "t_first_output" in r:
+        return r["t_first_output"]
+    return r.get("t_first")
+
+
 def summarize(records: Iterable[dict], warmup_s: float, duration_s: float, slo: SLO,
               max_tokens: int) -> dict[str, Any]:
     records = list(records)
@@ -45,6 +51,14 @@ def summarize(records: Iterable[dict], warmup_s: float, duration_s: float, slo: 
     ok = [r for r in inwin if r["status"] == "ok"]
 
     ttft = [(r["t_first"] - r["t_send"]) * 1000 for r in ok]
+    ttfo: list[float] = []
+    has_ttfo = False
+    for r in ok:
+        t_fo = _t_first_output(r)
+        if (r.get("reasoning_chunks") or 0) > 0 or t_fo is None or abs(t_fo - r["t_first"]) > 1e-6:
+            has_ttfo = True
+        if t_fo is not None:
+            ttfo.append((t_fo - r["t_send"]) * 1000)
     e2e = [r["t_end"] - r["t_send"] for r in ok]
     itl = [g for r in ok for g in (r.get("gaps_ms") or [])]
     tpot = []
@@ -64,13 +78,21 @@ def summarize(records: Iterable[dict], warmup_s: float, duration_s: float, slo: 
     done_in_window = sum(1 for r in records if r["status"] == "ok" and r.get("t_end") is not None
                          and w0 <= r["t_end"] < w1)
 
-    # SLO: a request passes if its TTFT and its mean inter-token time both meet the targets.
+    # SLO: a request passes if its TTFT, mean TPOT, and optional TTFO / per-request ITL p99 meet targets.
     passed = 0
     for r in ok:
         n = r.get("completion_tokens") or r.get("chunks") or 0
         t_first = (r["t_first"] - r["t_send"]) * 1000
         tp = (r["t_last"] - r["t_first"]) * 1000 / (n - 1) if n > 1 and r.get("t_last") is not None else 0
-        if t_first <= slo.ttft_ms and tp <= slo.itl_ms:
+        ok_slo = t_first <= slo.ttft_ms and tp <= slo.itl_ms
+        if ok_slo and slo.ttfo_ms is not None:
+            t_fo = _t_first_output(r)
+            ok_slo = t_fo is not None and (t_fo - r["t_send"]) * 1000 <= slo.ttfo_ms
+        if ok_slo and slo.itl_p99_ms is not None:
+            gaps = r.get("gaps_ms") or []
+            req_p99 = pct(gaps, 99) if gaps else 0.0
+            ok_slo = req_p99 is None or req_p99 <= slo.itl_p99_ms
+        if ok_slo:
             passed += 1
 
     out_tokens = [r.get("completion_tokens") for r in ok if r.get("completion_tokens") is not None]
@@ -88,6 +110,7 @@ def summarize(records: Iterable[dict], warmup_s: float, duration_s: float, slo: 
         "mean_output_tokens": mean_out,
         "output_length_ok": None if mean_out is None else mean_out >= 0.98 * max_tokens,
         **_stats("ttft_ms", ttft),
+        **(_stats("ttfo_ms", ttfo) if has_ttfo else {}),
         **_stats("itl_ms", itl),
         **_stats("tpot_ms", tpot),
         **_stats("e2e_s", e2e),

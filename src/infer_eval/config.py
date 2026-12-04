@@ -81,6 +81,8 @@ class SLO:
     ttft_ms: float = 1000.0
     itl_ms: float = 50.0
     attainment: float = 0.95
+    ttfo_ms: float | None = None
+    itl_p99_ms: float | None = None
 
 
 @dc.dataclass
