@@ -84,6 +84,7 @@ class Sampler:
         self._f = None
         self.mode: str | None = None
         self.remotes: list[_RemoteRecorder] = []
+        self.remote_errors: dict[str, str] = {}
 
     def _start_recorder(self) -> bool:
         o = self.opts
@@ -133,11 +134,15 @@ class Sampler:
                 r = _RemoteRecorder(node, self.trace.parent, self.opts.hz, self.log)
                 if r.start():
                     self.remotes.append(r)
+                elif r.error:
+                    self.remote_errors[node.host] = r.error
         return self
 
     def __exit__(self, *exc):
         for r in self.remotes:
             r.stop()
+            if r.error:
+                self.remote_errors[r.node.host] = r.error
         if self.proc:
             self.proc.send_signal(signal.SIGTERM)
             try:
@@ -169,6 +174,8 @@ class Sampler:
             out["gpu_count"] = len(ts.traces)
             if self.remotes:
                 out["gpu_remote_hosts"] = [r.node.host for r in self.remotes if r.fetched]
+            if self.remote_errors:
+                out["gpu_remote_errors"] = dict(self.remote_errors)
             return out
         if not self.path.exists():
             return {}
@@ -193,6 +200,38 @@ class Sampler:
         }
 
 
+def _quote_workdir(path: str) -> str:
+    """Escape a remote workdir for POSIX sh while preserving leading `~` / `~user` expansion."""
+    if not path or path == "~":
+        return path or "."
+    if path.startswith("~/"):
+        return "~/" + shlex.quote(path[2:])
+    if path.startswith("~") and "/" in path:
+        user, rest = path.split("/", 1)
+        if re.fullmatch(r"~[A-Za-z0-9_.-]+", user):
+            return f"{user}/{shlex.quote(rest)}"
+    return shlex.quote(path)
+
+
+def _quote_run(run: str) -> str:
+    """Safely quote each token of `node.run` for POSIX sh."""
+    tokens = shlex.split(run)
+    if not tokens:
+        raise ValueError("remote node.run must not be empty")
+    return shlex.join(tokens)
+
+
+def _ssh_opts(ssh_args) -> list[str]:
+    extra = list(ssh_args or [])
+    joined = " ".join(extra)
+    opts: list[str] = []
+    if "BatchMode=" not in joined:
+        opts += ["-o", "BatchMode=yes"]
+    if "ConnectTimeout=" not in joined:
+        opts += ["-o", "ConnectTimeout=10"]
+    return [*opts, *extra]
+
+
 class _RemoteRecorder:
     """`infer-gpu record` on another node over ssh; its trace is copied back after the level.
 
@@ -205,27 +244,54 @@ class _RemoteRecorder:
         self.rdir = f"/tmp/infer-gpu/{uuid.uuid4().hex[:12]}"
         self.proc = None
         self.fetched = False
+        self.error: str | None = None
 
     def _ssh(self) -> list[str]:
-        return ["ssh", "-o", "BatchMode=yes", *self.node.ssh_args, self.node.host]
+        return ["ssh", *_ssh_opts(self.node.ssh_args), self.node.host]
+
+    def _scp(self) -> list[str]:
+        return ["scp", "-q", *_ssh_opts(self.node.ssh_args)]
 
     def start(self) -> bool:
         n = self.node
-        rec = f"{n.run} record -o {self.rdir}/gpu_trace.csv --hz {self.hz} --until-stdin-eof"
+        rdir_q = shlex.quote(self.rdir)
+        out_q = shlex.quote(f"{self.rdir}/gpu_trace.csv")
+        rec = f"{_quote_run(n.run)} record -o {out_q} --hz {self.hz:g} --until-stdin-eof"
         if n.gpus:
-            rec += " --gpus " + ",".join(str(g) for g in n.gpus)
-        cmd = f"mkdir -p {self.rdir} && cd {n.workdir} && exec {rec}"
-        self.proc = subprocess.Popen([*self._ssh(), cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True)
+            rec += " --gpus " + shlex.quote(",".join(str(g) for g in n.gpus))
+        cmd = f"mkdir -p {rdir_q} && cd {_quote_workdir(n.workdir)} && exec {rec}"
+        try:
+            self.proc = subprocess.Popen(
+                [*self._ssh(), cmd],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError as exc:
+            self.error = f"ssh launch failed: {exc}"
+            self.log(f"   ! remote GPU recording on {n.host} not started: {self.error}")
+            return False
+
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:  # wait for READY: the remote sampler is running
             if self.proc.poll() is not None:
                 break
             r, _, _ = select.select([self.proc.stdout], [], [], 0.2)
-            if r and "READY" in (self.proc.stdout.readline() or ""):
-                return True
-        err = (self.proc.stderr.read() or "").strip()[-300:] if self.proc.poll() is not None else "timeout"
-        self.log(f"   ! remote GPU recording on {n.host} not started: {err}")
+            if r:
+                line = self.proc.stdout.readline()
+                if not line:  # EOF before READY
+                    break
+                if "READY" in line:
+                    return True
+
+        if self.proc.poll() is not None:
+            rc = self.proc.returncode
+            stderr = (self.proc.stderr.read() or "").strip()[-300:]
+            self.error = f"exit code {rc}: {stderr}" if stderr else f"exit code {rc}"
+        else:
+            self.error = "timeout waiting for READY"
+        self.log(f"   ! remote GPU recording on {n.host} not started: {self.error}")
         self._kill()
         return False
 
@@ -237,22 +303,49 @@ class _RemoteRecorder:
     def stop(self):
         if not self.proc:
             return
+        ssh_rc = None
+        ssh_err = ""
         try:
             self.proc.stdin.close()
-            self.proc.wait(timeout=20)
+            ssh_rc = self.proc.wait(timeout=20)
+            if self.proc.stderr:
+                ssh_err = (self.proc.stderr.read() or "").strip()[-300:]
         except (OSError, subprocess.TimeoutExpired):
             self._kill()
-        scp = ["scp", "-q", "-o", "BatchMode=yes", *self.node.ssh_args]
+            ssh_err = "timeout stopping remote recorder"
+
+        scp = self._scp()
         ok = True
+        scp_errs: list[str] = []
         for name, local in (("gpu_trace.csv", f"gpu_trace.{self.tag}.csv"),
                             ("gpu_trace.meta.json", f"gpu_trace.{self.tag}.meta.json")):
-            p = subprocess.run([*scp, f"{self.node.host}:{self.rdir}/{name}", str(self.local_dir / local)],
-                               capture_output=True, text=True)
-            ok = ok and p.returncode == 0
-        subprocess.run([*self._ssh(), f"rm -rf {shlex.quote(self.rdir)}"], capture_output=True)
+            try:
+                p = subprocess.run(
+                    [*scp, f"{self.node.host}:{self.rdir}/{name}", str(self.local_dir / local)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if p.returncode != 0:
+                    ok = False
+                    detail = (p.stderr or p.stdout).strip()[-200:]
+                    scp_errs.append(f"{name}: rc={p.returncode}" + (f" ({detail})" if detail else ""))
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                ok = False
+                scp_errs.append(f"{name}: {exc}")
+
+        if ssh_rc != 255:
+            subprocess.run([*self._ssh(), f"rm -rf {shlex.quote(self.rdir)}"], capture_output=True, timeout=15)
+
         self.fetched = ok
         if not ok:
-            self.log(f"   ! could not copy the GPU trace back from {self.node.host}")
+            parts = []
+            if ssh_rc not in (None, 0):
+                parts.append(f"ssh rc={ssh_rc}" + (f" ({ssh_err})" if ssh_err else ""))
+            elif ssh_err:
+                parts.append(ssh_err)
+            if scp_errs:
+                parts.append("scp " + "; ".join(scp_errs))
+            self.error = "; ".join(parts) or "scp failed"
+            self.log(f"   ! could not copy the GPU trace back from {self.node.host}: {self.error}")
 
 
 class RemoteMetricsCapture:
@@ -277,48 +370,92 @@ class RemoteMetricsCapture:
         self.window = (start_s, start_s + length_s)
         devices = ",".join(str(g) for g in node.gpus) if node.gpus else "all"
         start_at = t0 + start_s + self.wall_minus_perf
-        cmd = (f"mkdir -p {self.rdir} && cd {node.workdir} && exec {node.run} counters -d {length_s:g} "
-               f"-o {self.rdir}/gpu_metrics --gpus {devices} --hz {hz} --start-at {start_at:.3f} "
-               f"--summary {self.rdir}/gpu_metrics_summary.json" + (f" --set {shlex.quote(metric_set)}"
-                                                                   if metric_set else ""))
+        rdir_q = shlex.quote(self.rdir)
+        out_q = shlex.quote(f"{self.rdir}/gpu_metrics")
+        sum_q = shlex.quote(f"{self.rdir}/gpu_metrics_summary.json")
+        cmd = (
+            f"mkdir -p {rdir_q} && cd {_quote_workdir(node.workdir)} && "
+            f"exec {_quote_run(node.run)} counters -d {length_s:g} "
+            f"-o {out_q} --gpus {shlex.quote(devices)} --hz {hz} --start-at {start_at:.3f} "
+            f"--summary {sum_q}"
+            + (f" --set {shlex.quote(metric_set)}" if metric_set else "")
+        )
         self.timeout = start_s + length_s + 600  # export of a 10 kHz capture takes a while on the node
-        self.proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", *node.ssh_args, node.host, cmd],
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     text=True)
+        self.proc = None
+        try:
+            self.proc = subprocess.Popen(
+                ["ssh", *_ssh_opts(node.ssh_args), node.host, cmd],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+        except OSError as exc:
+            self.info["error"] = f"ssh launch failed: {exc}"
 
     def finish(self):
-        try:
-            out, err = self.proc.communicate(timeout=max(30.0, self.t0 + self.timeout - time.perf_counter()))
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            out, err = self.proc.communicate()
-            self.info["error"] = "remote capture timed out"
-        scp = ["scp", "-q", "-o", "BatchMode=yes", *self.node.ssh_args]
+        out, err = "", ""
+        rc = None
+        if self.proc is not None:
+            try:
+                out, err = self.proc.communicate(timeout=max(30.0, self.t0 + self.timeout - time.perf_counter()))
+                rc = self.proc.returncode
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                out, err = self.proc.communicate()
+                rc = self.proc.returncode
+                self.info["error"] = "remote capture timed out"
+
+        scp = ["scp", "-q", *_ssh_opts(self.node.ssh_args)]
         summ = self.d / f"gpu_metrics_summary.{self.tag}.json"
-        p = subprocess.run([*scp, f"{self.node.host}:{self.rdir}/gpu_metrics_summary.json", str(summ)],
-                           capture_output=True, text=True)
-        if p.returncode != 0 or not summ.exists():
-            self.info.setdefault("error", f"no summary from {self.node.host} (exit code {self.proc.returncode}): "
-                                          + ((err or "") + (out or "")).strip()[-400:])
-        else:
-            s = json.loads(summ.read_text(encoding="utf-8"))
-            if s.get("start_unix") is not None:
-                self.info["start_s"] = s["start_unix"] - self.wall_minus_perf - self.t0
-                self.info["start_source"] = s.get("start_source")
-                self.info["capture_s"] = s.get("duration_s")
-                lo, hi = self.window
-                end = self.info["start_s"] + (s.get("duration_s") or 0)
-                # Inside the measurement window if it began no earlier than planned and ended before
-                # the planned end plus the nsys start-up delay.
-                self.info["overlaps_window"] = bool(self.info["planned_inside"] and self.info["start_s"] >= lo - 0.5
-                                                    and end <= hi + 5)
-            if s.get("error"):
-                self.info["error"] = s["error"]
-            if self.fetch_report:
-                subprocess.run([*scp, f"{self.node.host}:{self.rdir}/gpu_metrics.nsys-rep",
-                                str(self.d / self.info["file"])], capture_output=True, text=True)
-        subprocess.run(["ssh", "-o", "BatchMode=yes", *self.node.ssh_args, self.node.host,
-                        f"rm -rf {shlex.quote(self.rdir)}"], capture_output=True)
+        if rc == 255:
+            detail = ((err or "") + (out or "")).strip()[-400:]
+            self.info.setdefault("error", f"ssh connection to {self.node.host} failed (rc=255): {detail}")
+        elif self.proc is not None:
+            try:
+                p = subprocess.run(
+                    [*scp, f"{self.node.host}:{self.rdir}/gpu_metrics_summary.json", str(summ)],
+                    capture_output=True, text=True, timeout=30,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                p = None
+                self.info.setdefault("error", f"scp summary from {self.node.host} failed: {exc}")
+
+            if p is not None and (p.returncode != 0 or not summ.exists()):
+                ssh_detail = ((err or "") + (out or "")).strip()[-300:]
+                scp_detail = (p.stderr or p.stdout).strip()[-200:]
+                self.info.setdefault(
+                    "error",
+                    f"no summary from {self.node.host} (ssh rc={rc}, scp rc={p.returncode}): "
+                    + (ssh_detail or scp_detail),
+                )
+            elif summ.exists():
+                s = json.loads(summ.read_text(encoding="utf-8"))
+                if s.get("start_unix") is not None:
+                    self.info["start_s"] = s["start_unix"] - self.wall_minus_perf - self.t0
+                    self.info["start_source"] = s.get("start_source")
+                    self.info["capture_s"] = s.get("duration_s")
+                    lo, hi = self.window
+                    end = self.info["start_s"] + (s.get("duration_s") or 0)
+                    # Inside the measurement window if it began no earlier than planned and ended before
+                    # the planned end plus the nsys start-up delay.
+                    self.info["overlaps_window"] = bool(
+                        self.info["planned_inside"] and self.info["start_s"] >= lo - 0.5 and end <= hi + 5
+                    )
+                if s.get("error"):
+                    self.info["error"] = s["error"]
+                if self.fetch_report:
+                    p_rep = subprocess.run(
+                        [*scp, f"{self.node.host}:{self.rdir}/gpu_metrics.nsys-rep",
+                         str(self.d / self.info["file"])],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    if p_rep.returncode != 0:
+                        self.info["fetch_error"] = (
+                            f"scp nsys-rep failed (rc={p_rep.returncode}): {(p_rep.stderr or '').strip()[-200:]}"
+                        )
+            subprocess.run(
+                ["ssh", *_ssh_opts(self.node.ssh_args), self.node.host, f"rm -rf {shlex.quote(self.rdir)}"],
+                capture_output=True, timeout=15,
+            )
+
         (self.d / f"gpu_metrics.{self.tag}.json").write_text(json.dumps(self.info, indent=2), encoding="utf-8")
         if self.info.get("error"):
             self.log(f"   ! GPU metrics on {self.node.host}: {self.info['error'].strip()[:200]}")
