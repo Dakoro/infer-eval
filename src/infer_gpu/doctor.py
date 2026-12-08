@@ -498,7 +498,7 @@ def check_remote_node(
         measured_ms, src = timesync_ms, "systemd-timesyncd"
     else:
         # Lightweight timestamp-only probe so uv/nsys execution time never biases the midpoint
-        ts_cmd = "date +%s.%N 2>/dev/null || python3 -c 'import time; print(f"{time.time():.6f}")'"
+        ts_cmd = "date +%s.%N 2>/dev/null || python3 -c 'import time; print(time.time())'"
         ts_t0 = time.time()
         ts_cp = subprocess.run([*base_ssh, ts_cmd], capture_output=True, text=True, timeout=10)
         ts_t1 = time.time()
