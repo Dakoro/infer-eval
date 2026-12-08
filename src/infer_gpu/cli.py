@@ -53,6 +53,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("doctor", help="check NVML, Nsight permissions, clocks, and remote SSH nodes")
     p.add_argument("--campaign", type=Path, help="campaign YAML to read gpu.remote nodes from")
     p.add_argument("--remote", action="append", default=[], help="remote SSH host to check (repeatable)")
+    p.add_argument("--remote-workdir", default=".", help="workdir for --remote hosts (default: .)")
+    p.add_argument("--remote-run", default="uv run infer-gpu", help="infer-gpu command for --remote hosts")
     p.add_argument("--probe-s", type=float, default=2.0, help="NVML refresh/energy probe duration in seconds")
     p.add_argument("--skew-warn-ms", type=float, default=50.0, help="clock skew warning threshold (ms)")
     p.add_argument("--json", action="store_true")
@@ -172,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.campaign:
             remotes.extend(load_remotes_from_campaign(a.campaign))
         for h in a.remote:
-            remotes.append({"host": h})
+            remotes.append({"host": h, "workdir": a.remote_workdir, "run": a.remote_run})
         report = run_doctor(remotes=remotes, probe_s=a.probe_s, skew_warn_ms=a.skew_warn_ms)
         if a.json:
             print(json.dumps(report.to_dict(), indent=2))

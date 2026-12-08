@@ -394,6 +394,20 @@ def _parse_chrony_offset_ms(text: str) -> float | None:
     return val_ms if m.group(2) == "fast" else -val_ms
 
 
+def _parse_timesync_offset_ms(text: str) -> float | None:
+    """Parse `Offset: +1.234ms` / `-450us` / `+0.120s` from `timedatectl timesync-status`."""
+    m = re.search(r"Offset\s*:\s*([+-]?[0-9.]+)\s*(us|ms|s)\b", text)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2)
+    if unit == "us":
+        return val / 1000.0
+    if unit == "s":
+        return val * 1000.0
+    return val
+
+
 def check_remote_node(
     host: str,
     *,
@@ -409,11 +423,10 @@ def check_remote_node(
 
     remote_script = (
         f"cd {_quote_remote_path(workdir)} 2>/dev/null || echo '__NO_WORKDIR__'; "
-        "python3 -c 'import time; print(\"__TS__\", f\"{time.time():.6f}\")' 2>/dev/null "
-        "|| date +'__TS__ %s.%N'; "
         f"({_quote_remote_cmd(run_cmd)} --help >/dev/null 2>&1 && echo '__INFER_GPU__ ok' || echo '__INFER_GPU__ missing'); "
         "(command -v nsys >/dev/null 2>&1 && echo \"__NSYS__ $(nsys --version 2>&1 | head -n 1)\" || echo '__NSYS__ missing'); "
-        "(command -v chronyc >/dev/null 2>&1 && chronyc tracking 2>/dev/null | sed 's/^/__CHRONY__ /' || true)"
+        "(command -v chronyc >/dev/null 2>&1 && chronyc tracking 2>/dev/null | sed 's/^/__CHRONY__ /' || true); "
+        "(command -v timedatectl >/dev/null 2>&1 && timedatectl timesync-status 2>/dev/null | sed 's/^/__TIMESYNC__ /' || true)"
     )
 
     t0 = time.time()
@@ -421,8 +434,7 @@ def check_remote_node(
         cp = subprocess.run([*base_ssh, remote_script], capture_output=True, text=True, timeout=15)
     except Exception as exc:  # noqa: BLE001
         return [CheckResult(f"remote:{host}", "fail", f"SSH invocation failed: {exc}")]
-    t1 = time.time()
-    rtt_ms = (t1 - t0) * 1000.0
+    probe_ms = (time.time() - t0) * 1000.0
 
     if cp.returncode != 0:
         lines = (cp.stderr or cp.stdout).strip().splitlines()
@@ -437,45 +449,69 @@ def check_remote_node(
         ]
 
     out = cp.stdout
-    remote_ts: float | None = None
     infer_gpu_ok = False
     nsys_line = "missing"
     chrony_lines: list[str] = []
+    timesync_lines: list[str] = []
     no_workdir = "__NO_WORKDIR__" in out
 
     for line in out.splitlines():
-        if line.startswith("__TS__ "):
-            try:
-                remote_ts = float(line.split()[1])
-            except ValueError:
-                pass
-        elif line.startswith("__INFER_GPU__ "):
+        if line.startswith("__INFER_GPU__ "):
             infer_gpu_ok = line.split()[1] == "ok"
         elif line.startswith("__NSYS__ "):
             nsys_line = line[len("__NSYS__ ") :].strip()
         elif line.startswith("__CHRONY__ "):
             chrony_lines.append(line[len("__CHRONY__ ") :])
+        elif line.startswith("__TIMESYNC__ "):
+            timesync_lines.append(line[len("__TIMESYNC__ ") :])
 
     conn_status: Status = "warn" if (no_workdir or not infer_gpu_ok) else "ok"
+    ssh_details: dict[str, Any] = {
+        "probe_ms": round(probe_ms, 2),
+        "workdir_exists": not no_workdir,
+        "infer_gpu": infer_gpu_ok,
+        "nsys": nsys_line,
+    }
+    if not infer_gpu_ok:
+        ssh_details["hint"] = (
+            "Pass --remote-workdir ~/projects/infer-eval (or --campaign <yaml>) and ensure `run` is in "
+            "non-interactive SSH PATH (e.g. `.venv/bin/infer-gpu`)."
+        )
     results.append(
         CheckResult(
             f"remote:{host}:ssh",
             conn_status,
-            f"connected (RTT {rtt_ms:.1f} ms), workdir={'MISSING' if no_workdir else workdir}, "
+            f"connected ({probe_ms:.0f} ms), workdir={'MISSING' if no_workdir else workdir}, "
             f"infer-gpu={'ok' if infer_gpu_ok else 'missing'}, nsys={nsys_line}",
-            {
-                "rtt_ms": round(rtt_ms, 2),
-                "workdir_exists": not no_workdir,
-                "infer_gpu": infer_gpu_ok,
-                "nsys": nsys_line,
-            },
+            ssh_details,
         )
     )
 
-    local_mid = 0.5 * (t0 + t1)
-    ssh_skew_ms = (remote_ts - local_mid) * 1000.0 if remote_ts is not None else None
     chrony_ms = _parse_chrony_offset_ms("\n".join(chrony_lines)) if chrony_lines else None
-    measured_ms = chrony_ms if chrony_ms is not None else ssh_skew_ms
+    timesync_ms = _parse_timesync_offset_ms("\n".join(timesync_lines)) if timesync_lines else None
+    ssh_skew_ms: float | None = None
+    rtt_ms = probe_ms
+
+    if chrony_ms is not None:
+        measured_ms, src = chrony_ms, "chronyc"
+    elif timesync_ms is not None:
+        measured_ms, src = timesync_ms, "systemd-timesyncd"
+    else:
+        # Lightweight timestamp-only probe so uv/nsys execution time never biases the midpoint
+        ts_cmd = "date +%s.%N 2>/dev/null || python3 -c 'import time; print(f"{time.time():.6f}")'"
+        ts_t0 = time.time()
+        ts_cp = subprocess.run([*base_ssh, ts_cmd], capture_output=True, text=True, timeout=10)
+        ts_t1 = time.time()
+        rtt_ms = (ts_t1 - ts_t0) * 1000.0
+        remote_ts = None
+        if ts_cp.returncode == 0 and ts_cp.stdout.strip():
+            try:
+                remote_ts = float(ts_cp.stdout.strip().splitlines()[-1])
+            except ValueError:
+                remote_ts = None
+        ssh_skew_ms = (remote_ts - 0.5 * (ts_t0 + ts_t1)) * 1000.0 if remote_ts is not None else None
+        measured_ms = ssh_skew_ms
+        src = f"ssh-rtt±{rtt_ms / 2:.1f}ms"
 
     if measured_ms is None:
         results.append(CheckResult(f"remote:{host}:clock", "warn", "Could not measure remote clock skew"))
@@ -487,12 +523,12 @@ def check_remote_node(
             st = "warn"
         else:
             st = "ok"
-        src = "chronyc" if chrony_ms is not None else f"ssh-rtt±{rtt_ms / 2:.1f}ms"
         clk_details: dict[str, Any] = {
             "offset_ms": round(measured_ms, 2),
             "source": src,
             "ssh_skew_ms": round(ssh_skew_ms, 2) if ssh_skew_ms is not None else None,
             "chrony_ms": round(chrony_ms, 2) if chrony_ms is not None else None,
+            "timesync_ms": round(timesync_ms, 2) if timesync_ms is not None else None,
         }
         if st != "ok":
             clk_details["hint"] = (
