@@ -1,4 +1,4 @@
-"""Command line: infer-gpu info | doctor | record | analyze | report | kernels | predict | calibrate."""
+"""Command line: infer-gpu info | doctor | record | analyze | report | kernels | predict | calibrate | cta-map."""
 
 from __future__ import annotations
 
@@ -181,6 +181,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--overlap-mode", choices=("serial", "compute_mem", "full_overlap"), default="compute_mem")
     p.add_argument("--commit", help="git commit SHA to stamp on calibration (default: auto)")
     _add_hw_override_args(p)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("cta-map", help="reconstruct critical path and GPU wait/bubble map from phase timestamps")
+    p.add_argument("trace", help="phase-timestamp JSON exported by mini-oracle --trace-phases")
+    p.add_argument("--top", type=int, default=None, help="show only top N kernels in table output")
+    p.add_argument("--plot", help="write a per-node timeline PNG here (requires matplotlib)")
     p.add_argument("--json", action="store_true")
 
     a = ap.parse_args(argv)
@@ -543,6 +549,27 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(pred_mod.format_calibration_report(cal, report))
             print(f"\nWrote calibration to {out_path}")
+        return 0
+
+    if a.cmd == "cta-map":
+        from . import cta_map
+        try:
+            rep = cta_map.analyze_cta_map(Path(a.trace))
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"infer-gpu: {exc}", file=sys.stderr)
+            return 2
+        if a.plot:
+            try:
+                plot_path = cta_map.plot_cta_map(rep, Path(a.plot))
+            except RuntimeError as exc:
+                print(f"infer-gpu: {exc}", file=sys.stderr)
+                return 2
+            if not a.json:
+                print(f"wrote plot to {plot_path}", file=sys.stderr)
+        if a.json:
+            print(json.dumps(rep.to_dict(), indent=2))
+        else:
+            print(cta_map.format_cta_map(rep, top=a.top))
         return 0
     return 2
 

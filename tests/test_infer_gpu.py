@@ -1489,3 +1489,240 @@ def test_cli_predict_and_calibrate_end_to_end(tmp_path, capsys):
     assert rc_txt == 0
     txt = capsys.readouterr().out
     assert "dgx-spark-2x-cx7" in txt and "PARETO_CORE" in txt
+
+
+# ---------------------------------------------------------------------------
+# Per-CTA GPU phase timestamps & critical-path map (cta_map)
+# ---------------------------------------------------------------------------
+
+def test_cta_map_sequential_handoff_bubbles():
+    from infer_gpu.cta_map import analyze_cta_map
+
+    # 3-node sequential chain with large completion handoff gaps (30 us + 25 us = 55 us out of 105 us)
+    trace = {
+        "meta": {"arch": "sm_89", "profile": "qwen3-4b", "regime": "n1", "layer_idx": 0, "rank": 0},
+        "nodes": [
+            {"node_id": 0, "kernel_name": "rmsnorm_1", "stream_id": 0, "grid_dim": [1, 1, 1], "block_dim": [256, 1, 1]},
+            {"node_id": 1, "kernel_name": "qkv_proj", "stream_id": 0, "grid_dim": [2, 1, 1], "block_dim": [64, 1, 1]},
+            {"node_id": 2, "kernel_name": "rope_kv", "stream_id": 0, "grid_dim": [1, 1, 1], "block_dim": [64, 1, 1]},
+        ],
+        "edges": [
+            {"producer_id": 0, "consumer_id": 1, "edge_type": "completion"},
+            {"producer_id": 1, "consumer_id": 2, "edge_type": "completion"},
+        ],
+        "events": [
+            {"node_id": 0, "cta_id": 0, "sm_id": 0, "rank": 0, "t_enter_ns": 1_000_000, "t_exit_ns": 1_010_000},
+            # 30 us handoff gap -> [1_040_000, 1_070_000]
+            {"node_id": 1, "cta_id": 0, "sm_id": 1, "rank": 0, "t_enter_ns": 1_040_000, "t_exit_ns": 1_068_000},
+            {"node_id": 1, "cta_id": 1, "sm_id": 2, "rank": 0, "t_enter_ns": 1_041_000, "t_exit_ns": 1_070_000},
+            # 25 us handoff gap -> [1_095_000, 1_105_000]
+            {"node_id": 2, "cta_id": 0, "sm_id": 3, "rank": 0, "t_enter_ns": 1_095_000, "t_exit_ns": 1_105_000},
+        ],
+    }
+    rep = analyze_cta_map(trace)
+    assert rep.critical_path_us == pytest.approx(105.0)
+    assert rep.compute_us == pytest.approx(50.0)
+    assert rep.handoff_us == pytest.approx(55.0)
+    assert rep.idle_gap_us == pytest.approx(55.0)
+    assert rep.hidden_off_critical_us == pytest.approx(0.0)
+    assert rep.dominant_bottleneck == "handoff-overhead"
+    assert "do not use nsys" in rep.diagnostic
+
+
+def test_cta_map_pdl_overlap_wait_vs_handoff():
+    from infer_gpu.cta_map import analyze_cta_map
+
+    # Producer [0, 100 us]; PDL consumer enters early at 60 us, finishes wait at 102 us, computes until 180 us.
+    # Overlapped PDL wait = 40 us (NOT double-counted in critical_path_us), post-producer handoff = 2 us.
+    trace = {
+        "meta": {"arch": "sm_121", "pdl_active": True, "layer_idx": 0, "rank": 0},
+        "nodes": [
+            {"node_id": 0, "kernel_name": "rmsnorm_1", "stream_id": 0, "grid_dim": [1, 1, 1], "block_dim": [256, 1, 1]},
+            {"node_id": 1, "kernel_name": "qkv_proj", "stream_id": 0, "grid_dim": [2, 1, 1], "block_dim": [64, 1, 1]},
+        ],
+        "edges": [{"producer_id": 0, "consumer_id": 1, "edge_type": "programmatic"}],
+        "events": [
+            {"node_id": 0, "cta_id": 0, "sm_id": 0, "rank": 0, "t_enter_ns": 0, "t_exit_ns": 100_000},
+            {
+                "node_id": 1, "cta_id": 0, "sm_id": 1, "rank": 0,
+                "t_enter_ns": 60_000, "t_wait_done_ns": 102_000, "t_compute_done_ns": 175_000, "t_exit_ns": 180_000,
+            },
+            {
+                "node_id": 1, "cta_id": 1, "sm_id": 2, "rank": 0,
+                "t_enter_ns": 60_000, "t_wait_done_ns": 102_000, "t_compute_done_ns": 176_000, "t_exit_ns": 180_000,
+            },
+        ],
+    }
+    rep = analyze_cta_map(trace)
+    assert rep.critical_path_us == pytest.approx(180.0)
+    assert rep.compute_us == pytest.approx(178.0)
+    assert rep.handoff_us == pytest.approx(2.0)
+    assert rep.wait_producer_us == pytest.approx(40.0)
+    assert rep.dominant_bottleneck == "producer-compute"
+    by_id = {n.node_id: n for n in rep.nodes}
+    assert by_id[1].wait_producer_us == pytest.approx(40.0)
+    assert by_id[1].handoff_us == pytest.approx(2.0)
+
+
+def test_cta_map_multistream_hidden_off_critical():
+    from infer_gpu.cta_map import analyze_cta_map
+
+    # Fork from rmsnorm_1 (0):
+    #   Stream 0 (critical): q_proj (1) [10, 90 us] -> rope_q (3) [91, 100 us]
+    #   Stream 1 (hidden):   kv_proj (2) [10, 35 us] -> rope_kv_write (4) [36, 42 us]
+    # Join at attn_decode (5) [101, 140 us]
+    trace = {
+        "meta": {"arch": "sm_89", "multistream_active": True, "layer_idx": 0, "rank": 0},
+        "nodes": [
+            {"node_id": 0, "kernel_name": "rmsnorm_1", "stream_id": 0},
+            {"node_id": 1, "kernel_name": "q_proj", "stream_id": 0},
+            {"node_id": 2, "kernel_name": "kv_proj", "stream_id": 1},
+            {"node_id": 3, "kernel_name": "rope_q", "stream_id": 0},
+            {"node_id": 4, "kernel_name": "rope_kv_write", "stream_id": 1},
+            {"node_id": 5, "kernel_name": "attn_decode", "stream_id": 0},
+        ],
+        "edges": [
+            {"producer_id": 0, "consumer_id": 1, "edge_type": "completion"},
+            {"producer_id": 0, "consumer_id": 2, "edge_type": "completion"},
+            {"producer_id": 1, "consumer_id": 3, "edge_type": "completion"},
+            {"producer_id": 2, "consumer_id": 4, "edge_type": "completion"},
+            {"producer_id": 3, "consumer_id": 5, "edge_type": "completion"},
+            {"producer_id": 4, "consumer_id": 5, "edge_type": "completion"},
+        ],
+        "events": [
+            {"node_id": 0, "cta_id": 0, "sm_id": 0, "rank": 0, "t_enter_ns": 0, "t_exit_ns": 10_000},
+            {"node_id": 1, "cta_id": 0, "sm_id": 1, "rank": 0, "t_enter_ns": 10_000, "t_exit_ns": 90_000},
+            {"node_id": 2, "cta_id": 0, "sm_id": 2, "rank": 0, "t_enter_ns": 10_000, "t_exit_ns": 35_000},
+            {"node_id": 3, "cta_id": 0, "sm_id": 1, "rank": 0, "t_enter_ns": 91_000, "t_exit_ns": 100_000},
+            {"node_id": 4, "cta_id": 0, "sm_id": 2, "rank": 0, "t_enter_ns": 36_000, "t_exit_ns": 42_000},
+            {"node_id": 5, "cta_id": 0, "sm_id": 0, "rank": 0, "t_enter_ns": 101_000, "t_exit_ns": 140_000},
+        ],
+    }
+    rep = analyze_cta_map(trace)
+    by_id = {n.node_id: n for n in rep.nodes}
+    assert by_id[1].on_critical_path and by_id[3].on_critical_path
+    assert not by_id[2].on_critical_path and not by_id[4].on_critical_path
+    assert by_id[2].removable_critical_us == 0.0 and by_id[2].hidden_off_critical_us == pytest.approx(25.0)
+    assert by_id[4].removable_critical_us == 0.0 and by_id[4].hidden_off_critical_us == pytest.approx(6.0)
+    assert rep.hidden_off_critical_us == pytest.approx(31.0)
+    assert rep.critical_path_us == pytest.approx(140.0)
+    assert by_id[3].slack_to_parallel_us == pytest.approx(58.0)  # 100 us - 42 us
+    assert any("kv_proj" in w and "removable_critical_us=0.0" in w for w in rep.off_critical_warnings)
+
+
+def test_cta_map_multirank_connectx7_and_tail_imbalance():
+    from infer_gpu.cta_map import analyze_cta_map
+
+    # Rank 0 o_proj has CTA tail imbalance (3 CTAs at 20 us, 1 straggler CTA at 50 us -> tail=30 us),
+    # followed by a 60 us ConnectX-7 collective AllReduce wait to Rank 1 rmsnorm_2.
+    trace = {
+        "meta": {"arch": "sm_121", "profile": "deepseek-v4-flash", "layer_idx": 0, "rank": 0},
+        "nodes": [
+            {"node_id": 0, "kernel_name": "o_proj_r0", "stream_id": 0},
+            {"node_id": 1, "kernel_name": "rmsnorm_2_r1", "stream_id": 0},
+        ],
+        "edges": [
+            {"producer_id": 0, "consumer_id": 1, "edge_type": "collective"},
+        ],
+        "events": [
+            {"node_id": 0, "cta_id": 0, "sm_id": 0, "rank": 0, "t_enter_ns": 0, "t_exit_ns": 20_000},
+            {"node_id": 0, "cta_id": 1, "sm_id": 1, "rank": 0, "t_enter_ns": 0, "t_exit_ns": 20_000},
+            {"node_id": 0, "cta_id": 2, "sm_id": 2, "rank": 0, "t_enter_ns": 0, "t_exit_ns": 20_000},
+            {"node_id": 0, "cta_id": 3, "sm_id": 3, "rank": 0, "t_enter_ns": 0, "t_exit_ns": 50_000},
+            {"node_id": 1, "cta_id": 0, "sm_id": 0, "rank": 1, "t_enter_ns": 110_000, "t_exit_ns": 130_000},
+        ],
+    }
+    rep = analyze_cta_map(trace)
+    assert rep.ranks == [0, 1]
+    assert rep.collective_wait_us == pytest.approx(60.0)
+    assert rep.dominant_bottleneck == "collective-wait"
+    by_id = {n.node_id: n for n in rep.nodes}
+    assert by_id[0].cta_p50_us == pytest.approx(20.0)
+    assert by_id[0].cta_max_us == pytest.approx(50.0)
+    assert by_id[0].tail_imbalance_us == pytest.approx(30.0)
+
+    # Without the collective wait, the 30 us CTA straggler drives tail-imbalance
+    trace_tail_only = {
+        "meta": {"arch": "sm_121", "layer_idx": 0, "rank": 0},
+        "nodes": [{"node_id": 0, "kernel_name": "o_proj", "stream_id": 0}],
+        "edges": [],
+        "events": [
+            {"node_id": 0, "cta_id": 0, "sm_id": 0, "rank": 0, "t_enter_ns": 0, "t_exit_ns": 20_000},
+            {"node_id": 0, "cta_id": 1, "sm_id": 1, "rank": 0, "t_enter_ns": 0, "t_exit_ns": 20_000},
+            {"node_id": 0, "cta_id": 2, "sm_id": 2, "rank": 0, "t_enter_ns": 0, "t_exit_ns": 20_000},
+            {"node_id": 0, "cta_id": 3, "sm_id": 3, "rank": 0, "t_enter_ns": 0, "t_exit_ns": 50_000},
+        ],
+    }
+    rep_tail = analyze_cta_map(trace_tail_only)
+    assert rep_tail.dominant_bottleneck == "tail-imbalance"
+    assert rep_tail.tail_imbalance_critical_us == pytest.approx(30.0)
+
+
+def test_cta_map_anti_vacuous_and_cli(tmp_path, capsys):
+    from infer_gpu.cli import main as gpu_main
+    from infer_gpu.cta_map import analyze_cta_map
+
+    # 1. Anti-vacuous pass: empty payload, zero events, inverted timestamps, and DAG cycles must raise
+    with pytest.raises(ValueError):
+        analyze_cta_map({})
+    with pytest.raises(ValueError, match="no CTA 'events'"):
+        analyze_cta_map({"meta": {}, "nodes": [{"node_id": 0, "kernel_name": "k"}], "edges": [], "events": []})
+    with pytest.raises(ValueError, match="Inconsistent timestamps"):
+        analyze_cta_map({
+            "meta": {},
+            "nodes": [{"node_id": 0, "kernel_name": "k"}],
+            "edges": [],
+            "events": [{"node_id": 0, "cta_id": 0, "sm_id": 0, "rank": 0, "t_enter_ns": 500, "t_exit_ns": 100}],
+        })
+    with pytest.raises(ValueError, match="Cycle detected"):
+        analyze_cta_map({
+            "meta": {},
+            "nodes": [{"node_id": 0, "kernel_name": "a"}, {"node_id": 1, "kernel_name": "b"}],
+            "edges": [
+                {"producer_id": 0, "consumer_id": 1, "edge_type": "completion"},
+                {"producer_id": 1, "consumer_id": 0, "edge_type": "completion"},
+            ],
+            "events": [
+                {"node_id": 0, "cta_id": 0, "sm_id": 0, "rank": 0, "t_enter_ns": 0, "t_exit_ns": 10},
+                {"node_id": 1, "cta_id": 0, "sm_id": 0, "rank": 0, "t_enter_ns": 10, "t_exit_ns": 20},
+            ],
+        })
+
+    # 2. CLI `infer-gpu cta-map` (JSON + text + --top + --plot) and exit code 2 on invalid file
+    bad_file = tmp_path / "empty.json"
+    bad_file.write_text("", encoding="utf-8")
+    assert gpu_main(["cta-map", str(bad_file)]) == 2
+    capsys.readouterr()
+
+    valid_file = tmp_path / "trace.json"
+    valid_file.write_text(
+        json.dumps({
+            "meta": {"arch": "sm_89", "profile": "qwen3-4b", "regime": "n1", "layer_idx": 0, "rank": 0},
+            "nodes": [
+                {"node_id": 0, "kernel_name": "q_proj", "stream_id": 0},
+                {"node_id": 1, "kernel_name": "kv_proj", "stream_id": 1},
+                {"node_id": 2, "kernel_name": "attn_decode", "stream_id": 0},
+            ],
+            "edges": [
+                {"producer_id": 0, "consumer_id": 2, "edge_type": "completion"},
+                {"producer_id": 1, "consumer_id": 2, "edge_type": "completion"},
+            ],
+            "events": [
+                {"node_id": 0, "cta_id": 0, "sm_id": 0, "rank": 0, "t_enter_ns": 0, "t_exit_ns": 80_000},
+                {"node_id": 1, "cta_id": 0, "sm_id": 1, "rank": 0, "t_enter_ns": 0, "t_exit_ns": 20_000},
+                {"node_id": 2, "cta_id": 0, "sm_id": 0, "rank": 0, "t_enter_ns": 82_000, "t_exit_ns": 110_000},
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    plot_out = tmp_path / "cta_timeline.png"
+    assert gpu_main(["cta-map", str(valid_file), "--plot", str(plot_out), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["critical_path_us"] == pytest.approx(110.0)
+    assert payload["hidden_off_critical_us"] == pytest.approx(20.0)
+    assert plot_out.is_file() and plot_out.stat().st_size > 1000
+
+    assert gpu_main(["cta-map", str(valid_file), "--top", "2"]) == 0
+    txt = capsys.readouterr().out
+    assert "CTA-MAP BOTTLENECK:" in txt and "q_proj" in txt
