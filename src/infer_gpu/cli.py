@@ -1,4 +1,4 @@
-"""Command line: infer-gpu info | doctor | record | analyze | report | kernels."""
+"""Command line: infer-gpu info | doctor | record | analyze | report | kernels | predict | calibrate."""
 
 from __future__ import annotations
 
@@ -139,6 +139,49 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("new", help="candidate .ncu-rep report (B)")
     q.add_argument("--top-stalls", type=int, default=3, help="top stall-cycle deltas per kernel (default 3)")
     q.add_argument("--json", action="store_true")
+
+    def _add_hw_override_args(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--peak-bw-gbs", type=float, help="override hardware peak memory BW (GB/s)")
+        parser.add_argument("--sol-memcpy-gbs", type=float, help="override measured SOL memcpy BW (GB/s)")
+        parser.add_argument("--peak-tflops", type=float, help="override hardware dense tensor TFLOPS")
+        parser.add_argument("--vram-gb", type=float, help="override per-GPU memory capacity (GB)")
+        parser.add_argument("--interconnect-bw-gbs", type=float, help="override TP interconnect BW (GB/s)")
+        parser.add_argument("--interconnect-lat-us", type=float, help="override TP collective base latency (us)")
+
+    p = sub.add_parser("predict", help="predict TPOT/TTFT/throughput and Pareto frontier over a config grid")
+    p.add_argument("--hw", required=True, help="hardware preset (dgx-spark-gb10, dgx-spark-2x-cx7, rtx-pro-6000, rtx-4070-laptop) or YAML/JSON file")
+    p.add_argument("--model", required=True, help="model specification YAML/JSON file")
+    p.add_argument("--model-name", help="model key if --model points to a multi-model registry")
+    p.add_argument("--concurrency", default="1,4,8,16", help="comma-separated concurrency values (default: 1,4,8,16)")
+    p.add_argument("--ctx", type=int, default=4096, help="prompt context length in tokens (default: 4096)")
+    p.add_argument("--gen-len", type=int, default=256, help="generated tokens per request (default: 256)")
+    p.add_argument("--tp", help="comma-separated tensor-parallel sizes (default: hardware preset tp_size)")
+    p.add_argument("--quant-bits", help="comma-separated weight bit widths or precisions, e.g. 16,8,4 or bf16,fp8,mxfp4")
+    p.add_argument("--prefix-cache-hit", type=float, default=0.0, help="prefix cache hit ratio in [0, 1] (default: 0.0)")
+    p.add_argument("--overlap-mode", choices=("serial", "compute_mem", "full_overlap"), default="compute_mem",
+                   help="critical-path overlap mode (default: compute_mem)")
+    p.add_argument("--slack-pct", type=float, default=15.0,
+                   help="WeaveLayer borderline margin around the Pareto front in %% (default: 15.0)")
+    p.add_argument("--cal", help="calibration JSON/YAML file from `infer-gpu calibrate`")
+    p.add_argument("--commit", help="current git commit SHA for calibration freshness check (default: auto)")
+    p.add_argument("--pareto-only", action="store_true",
+                   help="keep only PARETO_CORE and EXPLORE_BORDERLINE candidates (drop DOMINATED)")
+    _add_hw_override_args(p)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("calibrate", help="recalibrate predictor factors from observed benchmark runs")
+    p.add_argument("--hw", required=True, help="hardware preset or YAML/JSON file")
+    p.add_argument("--model", required=True, help="model specification YAML/JSON file")
+    p.add_argument("--model-name", help="model key if --model points to a multi-model registry")
+    p.add_argument("--observed", required=True, help="observed runs JSON or CSV file")
+    p.add_argument("--out", required=True, help="output path for calibrated factors JSON/YAML")
+    p.add_argument("--init-cal", help="optional previous calibration JSON/YAML file")
+    p.add_argument("--ctx", type=int, default=4096, help="default prompt length if omitted in observations")
+    p.add_argument("--gen-len", type=int, default=256, help="default gen length if omitted in observations")
+    p.add_argument("--overlap-mode", choices=("serial", "compute_mem", "full_overlap"), default="compute_mem")
+    p.add_argument("--commit", help="git commit SHA to stamp on calibration (default: auto)")
+    _add_hw_override_args(p)
+    p.add_argument("--json", action="store_true")
 
     a = ap.parse_args(argv)
 
@@ -392,6 +435,114 @@ def main(argv: list[str] | None = None) -> int:
         print("top kernels:")
         for t in b["top"]:
             print(f"  {t['share']:6.1%}  {t['category']:<13} {t['name'][:100]}")
+        return 0
+
+    if a.cmd in ("predict", "calibrate"):
+        from dataclasses import replace
+        from . import predictor as pred_mod
+
+        def _apply_hw_overrides(hw_spec: pred_mod.HardwareSpec) -> pred_mod.HardwareSpec:
+            kw = {}
+            if a.peak_bw_gbs is not None:
+                kw["peak_bw_gbs"] = a.peak_bw_gbs
+            if a.sol_memcpy_gbs is not None:
+                kw["sol_memcpy_gbs"] = a.sol_memcpy_gbs
+            if a.peak_tflops is not None:
+                kw["peak_tflops"] = a.peak_tflops
+            if a.vram_gb is not None:
+                kw["vram_gb"] = a.vram_gb
+            if a.interconnect_bw_gbs is not None:
+                kw["interconnect_bw_gbs"] = a.interconnect_bw_gbs
+            if a.interconnect_lat_us is not None:
+                kw["interconnect_lat_us"] = a.interconnect_lat_us
+            return replace(hw_spec, **kw) if kw else hw_spec
+
+        try:
+            hw = _apply_hw_overrides(pred_mod.load_hardware(a.hw))
+            model = pred_mod.load_model(a.model, model_name=a.model_name)
+        except (FileNotFoundError, KeyError, ValueError, RuntimeError) as exc:
+            print(f"infer-gpu: {exc}", file=sys.stderr)
+            return 2
+
+        commit = a.commit if a.commit is not None else pred_mod.current_git_commit()
+
+        if a.cmd == "predict":
+            try:
+                cal = pred_mod.load_calibration(a.cal) if a.cal else pred_mod.CalibrationFactors()
+                concs = [int(x.strip()) for x in a.concurrency.split(",") if x.strip()]
+                tps = (
+                    [int(x.strip()) for x in a.tp.split(",") if x.strip()]
+                    if a.tp
+                    else [hw.tp_size]
+                )
+                qbits = (
+                    [pred_mod._parse_bits(x.strip(), model.weight_bits) for x in a.quant_bits.split(",") if x.strip()]
+                    if a.quant_bits
+                    else [model.weight_bits]
+                )
+                grid = pred_mod.SweepGrid(
+                    weight_bits=qbits,
+                    concurrency=concs,
+                    tp_size=tps,
+                    prompt_len=a.ctx,
+                    gen_len=a.gen_len,
+                    prefix_cache_hit_ratio=a.prefix_cache_hit,
+                    overlap_mode=a.overlap_mode,
+                )
+                candidates = pred_mod.sweep_frontier(hw, model, grid, cal, slack_pct=a.slack_pct)
+            except (FileNotFoundError, ValueError, RuntimeError) as exc:
+                print(f"infer-gpu: {exc}", file=sys.stderr)
+                return 2
+
+            total_grid = len(qbits) * len(tps) * len(concs)
+            oom_count = total_grid - len(candidates)
+            warnings = pred_mod.check_calibration_freshness(cal, current_commit=commit)
+            shown = (
+                [c for c in candidates if c.status != "DOMINATED"]
+                if a.pareto_only
+                else candidates
+            )
+            if a.json:
+                payload = {
+                    "hardware": hw.to_dict(),
+                    "model": model.to_dict(),
+                    "calibration": cal.to_dict(),
+                    "warnings": warnings,
+                    "oom_filtered": oom_count,
+                    "candidates": [c.to_dict() for c in shown],
+                }
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    pred_mod.format_prediction_table(
+                        hw, model, shown, oom_count=oom_count, warnings=warnings
+                    )
+                )
+            return 0
+
+        # calibrate
+        try:
+            init_cal = pred_mod.load_calibration(a.init_cal) if a.init_cal else None
+            cal, report = pred_mod.calibrate_from_observations(
+                Path(a.observed),
+                hw,
+                model,
+                init_cal,
+                current_commit=commit,
+                default_prompt_len=a.ctx,
+                default_gen_len=a.gen_len,
+                default_overlap_mode=a.overlap_mode,
+            )
+            out_path = pred_mod.save_calibration(cal, Path(a.out))
+        except (FileNotFoundError, ValueError, TypeError, RuntimeError) as exc:
+            print(f"infer-gpu: {exc}", file=sys.stderr)
+            return 2
+
+        if a.json:
+            print(json.dumps({"out": str(out_path), "calibration": cal.to_dict(), "report": report.to_dict()}, indent=2))
+        else:
+            print(pred_mod.format_calibration_report(cal, report))
+            print(f"\nWrote calibration to {out_path}")
         return 0
     return 2
 

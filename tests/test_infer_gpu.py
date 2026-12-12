@@ -1174,3 +1174,318 @@ def test_findings_idle_under_locked_clocks():
     assert res["clk_idle_with_app_clocks_share"] == pytest.approx(3 / 12)
     assert res["thr_any"] == pytest.approx(0.0)  # idle/app_clocks must not pollute thr_*
     assert any("idle" in m and "0x1" in m and "app_clocks" in m for m in res["findings"])
+
+
+# ---------------------------------------------------------------------------
+# Analytical predictor, Pareto frontier, and empirical calibration
+# ---------------------------------------------------------------------------
+
+def _dense_70b(weight_bits: float = 16.0):
+    from infer_gpu.predictor import ModelSpec
+
+    return ModelSpec(
+        name="llama-3-70b",
+        total_params_b=70.0,
+        active_params_b=70.0,
+        num_layers=80,
+        hidden_dim=8192,
+        kv_heads=8,
+        head_dim=128,
+        weight_bits=weight_bits,
+        kv_bits=16.0,
+    )
+
+
+def _moe_120b(weight_bits: float = 4.25):
+    from infer_gpu.predictor import ModelSpec
+
+    return ModelSpec(
+        name="gpt-oss-120b",
+        total_params_b=116.83,
+        active_params_b=5.1,
+        num_layers=36,
+        hidden_dim=2880,
+        kv_heads=8,
+        head_dim=64,
+        num_experts=128,
+        experts_per_tok=4,
+        weight_bits=weight_bits,
+        kv_bits=16.0,
+    )
+
+
+def test_predictor_physics_quant_oom_tp_moe_and_overlap():
+    from dataclasses import replace
+    from infer_gpu.predictor import (
+        HARDWARE_PRESETS,
+        CalibrationFactors,
+        HardwareSpec,
+        WorkloadSpec,
+        predict_point,
+    )
+
+    spark1 = HARDWARE_PRESETS["dgx-spark-gb10"]
+    spark2 = HARDWARE_PRESETS["dgx-spark-2x-cx7"]
+    laptop = HARDWARE_PRESETS["rtx-4070-laptop"]
+    cal = CalibrationFactors()
+    w = WorkloadSpec(concurrency=4, prompt_len=4096, gen_len=256)
+
+    # 1. BF16 -> FP8 -> FP4 monotonic speedup & VRAM reduction + OOM on 1x Spark for 70B BF16
+    p16 = predict_point(spark1, _dense_70b(16.0), w, cal)
+    p8 = predict_point(spark1, _dense_70b(8.0), w, cal)
+    p4 = predict_point(spark1, _dense_70b(4.0), w, cal)
+    assert not p16.fits_vram and p16.bottleneck == "oom"
+    assert p8.fits_vram and p4.fits_vram
+    assert p16.weights_ms > p8.weights_ms > p4.weights_ms
+    assert p16.tpot_ms > p8.tpot_ms > p4.tpot_ms
+    assert p16.total_vram_gb > p8.total_vram_gb > p4.total_vram_gb
+    assert p4.interactivity_tok_s > p8.interactivity_tok_s > p16.interactivity_tok_s
+    assert p4.tpot_ms_low < p4.tpot_ms < p4.tpot_ms_high
+
+    # 70B BF16 fits when sharded across 2x Spark (TP=2), whereas 8B BF16 OOMs on 8 GB laptop
+    p16_tp2 = predict_point(spark2, _dense_70b(16.0), w, cal)
+    assert p16_tp2.fits_vram and p16_tp2.comm_ms > 0.0
+    p8b_laptop = predict_point(laptop, replace(_dense_70b(16.0), total_params_b=8.0, active_params_b=8.0, num_layers=32, hidden_dim=4096), w, cal)
+    assert not p8b_laptop.fits_vram and p8b_laptop.bottleneck == "oom"
+
+    # 2. TP=2 ConnectX-7 communication overhead vs NVLink
+    nvlink = HardwareSpec(
+        name="nvlink-2x",
+        peak_bw_gbs=273.0,
+        peak_tflops=165.0,
+        vram_gb=128.0,
+        unified_memory=True,
+        tp_size=2,
+        interconnect_bw_gbs=450.0,
+        interconnect_lat_us=3.0,
+        kernel_launch_overhead_us=450.0,
+    )
+    p_cx7 = predict_point(spark2, _dense_70b(8.0), WorkloadSpec(concurrency=8, prompt_len=4096), cal)
+    p_nvl = predict_point(nvlink, _dense_70b(8.0), WorkloadSpec(concurrency=8, prompt_len=4096), cal)
+    assert p_cx7.comm_ms > 5.0 * p_nvl.comm_ms
+    assert p_cx7.tpot_ms > p_nvl.tpot_ms
+
+    # 3. MoE probabilistic unique-expert activation as concurrency N grows
+    moe = _moe_120b(4.25)
+    assert moe.effective_params_b(1) == pytest.approx(moe.active_params_b, rel=1e-9)
+    eff_4 = moe.effective_params_b(4)
+    eff_16 = moe.effective_params_b(16)
+    eff_256 = moe.effective_params_b(256)
+    assert moe.active_params_b < eff_4 < eff_16 < eff_256 < moe.total_params_b
+    assert eff_256 == pytest.approx(moe.total_params_b, rel=0.01)
+    pm1 = predict_point(spark1, moe, WorkloadSpec(concurrency=1, prompt_len=2048), cal)
+    pm16 = predict_point(spark1, moe, WorkloadSpec(concurrency=16, prompt_len=2048), cal)
+    assert pm16.weights_ms > 5.0 * pm1.weights_ms
+
+    # 4. Critical-path overlap modes: full_overlap <= compute_mem < serial
+    w_base = WorkloadSpec(concurrency=16, prompt_len=4096, gen_len=256)
+    ps = predict_point(spark2, _dense_70b(8.0), replace(w_base, overlap_mode="serial"), cal)
+    pcm = predict_point(spark2, _dense_70b(8.0), replace(w_base, overlap_mode="compute_mem"), cal)
+    pfo = predict_point(spark2, _dense_70b(8.0), replace(w_base, overlap_mode="full_overlap"), cal)
+    assert pfo.tpot_ms <= pcm.tpot_ms < ps.tpot_ms
+    assert ps.tpot_ms == pytest.approx(ps.weights_ms + ps.kv_read_ms + ps.compute_ms + ps.comm_ms + ps.overhead_ms)
+    assert pcm.tpot_ms == pytest.approx(max(pcm.weights_ms + pcm.kv_read_ms, pcm.compute_ms) + pcm.comm_ms + pcm.overhead_ms)
+
+    # 5. Prefix cache hit reduces TTFT; sol_memcpy_gbs overrides peak_bw_gbs
+    p_cold = predict_point(spark1, _dense_70b(4.0), WorkloadSpec(concurrency=1, prompt_len=8192, prefix_cache_hit_ratio=0.0), cal)
+    p_warm = predict_point(spark1, _dense_70b(4.0), WorkloadSpec(concurrency=1, prompt_len=8192, prefix_cache_hit_ratio=0.8), cal)
+    assert p_warm.ttft_ms < p_cold.ttft_ms * 0.4
+    hw_sol = HardwareSpec.from_dict({**spark1.to_dict(), "sol_memcpy_gbs": 210.0})
+    assert hw_sol.effective_bw_gbs == pytest.approx(210.0)
+    assert predict_point(hw_sol, _dense_70b(4.0), w, cal).weights_ms > p4.weights_ms
+
+
+def test_sweep_frontier_asymmetric_weavelayer_classification():
+    from infer_gpu.predictor import HARDWARE_PRESETS, SweepGrid, sweep_frontier
+
+    # 70B on DGX Spark: BF16 TP=1 OOMs; FP8/FP4 TP=1,2 produce PARETO_CORE, EXPLORE_BORDERLINE, and DOMINATED
+    hw = HARDWARE_PRESETS["dgx-spark-gb10"]
+    model = _dense_70b(16.0)
+    grid = SweepGrid(
+        weight_bits=(16.0, 8.0, 4.0),
+        concurrency=(1, 4, 8, 16),
+        tp_size=(1, 2),
+        prompt_len=4096,
+        gen_len=256,
+    )
+    cands = sweep_frontier(hw, model, grid, slack_pct=15.0)
+    # 16-bit TP=1 (4 concurrencies) are OOM and filtered out -> 24 - 4 = 20 feasible
+    assert len(cands) == 20
+    assert all(c.prediction.fits_vram for c in cands)
+
+    statuses = {c.status for c in cands}
+    assert "PARETO_CORE" in statuses
+    assert "DOMINATED" in statuses
+    assert all(c.distance_to_front_pct == 0.0 for c in cands if c.status == "PARETO_CORE")
+
+    # Verify asymmetric slack_pct threshold cleanly promotes near-front points into EXPLORE_BORDERLINE
+    dom_dists = sorted(c.distance_to_front_pct for c in cands if c.status != "PARETO_CORE")
+    assert dom_dists and dom_dists[0] > 0.0
+    threshold = dom_dists[0] + 1.0
+    cands_wide = sweep_frontier(hw, model, grid, slack_pct=threshold)
+    assert any(c.status == "EXPLORE_BORDERLINE" for c in cands_wide)
+    cands_zero = sweep_frontier(hw, model, grid, slack_pct=0.0)
+    assert not any(c.status == "EXPLORE_BORDERLINE" for c in cands_zero)
+
+
+def test_calibration_convergence_guards_drift_and_stale_commit():
+    import random
+    from dataclasses import replace
+    from infer_gpu.predictor import (
+        HARDWARE_PRESETS,
+        CalibrationFactors,
+        Observation,
+        WorkloadSpec,
+        calibrate_from_observations,
+        predict_point,
+    )
+
+    hw = HARDWARE_PRESETS["dgx-spark-gb10"]
+    model = _dense_70b(8.0)
+    truth = CalibrationFactors(
+        bw_eff=0.62,
+        compute_eff=0.48,
+        comm_eff=0.55,
+        fixed_step_overhead_us=2200.0,
+    )
+
+    # Generate noisy synthetic observations across weight_bits, concurrency, and TP=1,2
+    rng = random.Random(42)
+    obs: list[Observation] = []
+    for wb, tp, n in [(8.0, 1, 1), (8.0, 1, 8), (4.0, 1, 1), (4.0, 1, 16), (8.0, 2, 1), (8.0, 2, 8), (4.0, 2, 16)]:
+        p = predict_point(
+            replace(hw, tp_size=tp),
+            replace(model, weight_bits=wb),
+            WorkloadSpec(concurrency=n, prompt_len=4096, gen_len=256),
+            truth,
+        )
+        noise = 1.0 + rng.uniform(-0.02, 0.02)
+        obs.append(
+            Observation(
+                concurrency=n,
+                weight_bits=wb,
+                tp_size=tp,
+                measured_tpot_ms=p.tpot_ms * noise,
+                measured_ttft_ms=p.ttft_ms * noise,
+                prompt_len=4096,
+                gen_len=256,
+            )
+        )
+
+    init = CalibrationFactors(bw_eff=0.90, compute_eff=0.80, comm_eff=0.90, fixed_step_overhead_us=0.0, source_commit="old1234")
+    cal, rep = calibrate_from_observations(obs, hw, model, init, current_commit="new5678")
+    assert rep.mape_after_pct < rep.mape_before_pct
+    assert rep.mape_after_pct < 3.0
+    assert 0.0 < cal.bw_eff <= 1.05 and 0.0 < cal.compute_eff <= 1.05 and 0.0 < cal.comm_eff <= 1.05
+    assert cal.bw_eff == pytest.approx(truth.bw_eff, abs=0.05)
+    assert cal.compute_eff == pytest.approx(truth.compute_eff, abs=0.08)
+    assert cal.source_commit == "new5678" and cal.n_observations == len(obs)
+    assert any("Stale calibration" in w and "old1234" in w and "new5678" in w for w in rep.warnings)
+
+    # Anti-vacuous fit: reject empty list and non-positive values
+    with pytest.raises(ValueError, match="No observations"):
+        calibrate_from_observations([], hw, model, init)
+    with pytest.raises(ValueError, match="measured_tpot_ms"):
+        calibrate_from_observations(
+            [{"concurrency": 1, "weight_bits": 8, "tp_size": 1, "measured_tpot_ms": -5.0}],
+            hw,
+            model,
+        )
+
+    # Monotonic residual drift correlated with run_order triggers WeaveLayer drift warning
+    base_pred = predict_point(hw, replace(model, weight_bits=4.0), WorkloadSpec(concurrency=4, prompt_len=4096), truth)
+    drifting = [
+        {
+            "concurrency": 4,
+            "weight_bits": 4.0,
+            "tp_size": 1,
+            "measured_tpot_ms": base_pred.tpot_ms * (0.90 + 0.05 * i),
+            "run_order": i + 1,
+        }
+        for i in range(6)
+    ]
+    _, drift_rep = calibrate_from_observations(drifting, hw, model, truth)
+    assert drift_rep.drift_spearman_rho is not None and drift_rep.drift_spearman_rho > 0.9
+    assert any("Monotonic residual drift" in w for w in drift_rep.warnings)
+
+
+def test_cli_predict_and_calibrate_end_to_end(tmp_path, capsys):
+    from infer_gpu.cli import main as gpu_main
+    from infer_gpu.predictor import HARDWARE_PRESETS, CalibrationFactors, WorkloadSpec, predict_point
+
+    model_yaml = tmp_path / "model.yaml"
+    model_yaml.write_text(
+        textwrap.dedent("""\
+            name: llama-3-70b
+            total_params_b: 70.0
+            active_params_b: 70.0
+            num_layers: 80
+            hidden_dim: 8192
+            kv_heads: 8
+            head_dim: 128
+            weight_bits: 8
+            kv_bits: 16
+        """),
+        encoding="utf-8",
+    )
+
+    # Build a synthetic CSV of observations (simple table format)
+    hw = HARDWARE_PRESETS["dgx-spark-gb10"]
+    model = _dense_70b(8.0)
+    truth = CalibrationFactors(bw_eff=0.68, compute_eff=0.52, comm_eff=0.65, fixed_step_overhead_us=800.0)
+    csv_lines = ["concurrency,weight_bits,tp_size,measured_tpot_ms,measured_ttft_ms,run_order"]
+    for idx, (wb, n) in enumerate([(8, 1), (8, 8), (4, 1), (4, 8), (4, 16)], start=1):
+        p = predict_point(hw, _dense_70b(float(wb)), WorkloadSpec(concurrency=n, prompt_len=4096, gen_len=256), truth)
+        csv_lines.append(f"{n},{wb},1,{p.tpot_ms:.3f},{p.ttft_ms:.3f},{idx}")
+    obs_csv = tmp_path / "runs.csv"
+    obs_csv.write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+    cal_out = tmp_path / "cal.json"
+
+    rc_cal = gpu_main([
+        "calibrate",
+        "--hw", "dgx-spark-gb10",
+        "--model", str(model_yaml),
+        "--observed", str(obs_csv),
+        "--out", str(cal_out),
+        "--commit", "abc1234",
+        "--json",
+    ])
+    assert rc_cal == 0
+    cal_payload = json.loads(capsys.readouterr().out)
+    assert cal_out.is_file()
+    assert cal_payload["calibration"]["source_commit"] == "abc1234"
+    assert cal_payload["report"]["mape_after_pct"] < 1.0
+
+    # Run predict with the saved calibration and a DIFFERENT --commit to verify staleness warning
+    rc_pred = gpu_main([
+        "predict",
+        "--hw", "dgx-spark-gb10",
+        "--model", str(model_yaml),
+        "--concurrency", "1,4,8,16",
+        "--ctx", "4096",
+        "--tp", "1,2",
+        "--quant-bits", "16,8,4",
+        "--cal", str(cal_out),
+        "--commit", "def5678",
+        "--pareto-only",
+        "--json",
+    ])
+    assert rc_pred == 0
+    pred_payload = json.loads(capsys.readouterr().out)
+    assert pred_payload["oom_filtered"] == 4  # 16-bit TP=1 filtered as OOM
+    assert pred_payload["candidates"]
+    assert all(c["status"] != "DOMINATED" for c in pred_payload["candidates"])
+    assert any("Stale calibration" in w for w in pred_payload["warnings"])
+
+    # Also verify human-readable table mode works cleanly
+    rc_txt = gpu_main([
+        "predict",
+        "--hw", "dgx-spark-2x-cx7",
+        "--model", str(model_yaml),
+        "--concurrency", "1,4,8",
+        "--ctx", "4096",
+        "--quant-bits", "16,8,4",
+    ])
+    assert rc_txt == 0
+    txt = capsys.readouterr().out
+    assert "dgx-spark-2x-cx7" in txt and "PARETO_CORE" in txt
