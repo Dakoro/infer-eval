@@ -981,6 +981,69 @@ def test_ncu_demangled_argv_and_unified_memory_bound(tmp_path):
     assert ncu.bound({"sm_pct": 55.0, "memory_pct": 36.0, "dram_pct": None, "occupancy_pct": 17.0}) == "occupancy-bound"
 
 
+def test_ncu_default_regex_moe_epilogues_and_categories():
+    import re
+
+    # Must compile cleanly as case-sensitive ECMAScript regex without PCRE-only syntax.
+    for forbidden in ("(?i)", "(?<=", "(?<!"):
+        assert forbidden not in ncu.DEFAULT_REGEX
+    rx = re.compile(ncu.DEFAULT_REGEX)
+
+    should_match = [
+        "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_nn_align8>(Params)",
+        "vllm::moe::topkGatingSoftmaxKernelLauncher",
+        "vllm::moe::moe_align_block_size_kernel<int>",
+        "fused_moe_kernel",
+        "vllm::act_and_mul_kernel<c10::BFloat16, vllm::silu_kernel>",
+        "void vllm::fused_add_rms_norm_kernel<__nv_bfloat16>(...)",
+        "trtllm::kernels::moeCombineKernel",
+        "ggml_cuda_op_mul_mat_q",
+        "oracle_moe_router_mma",
+        "oracle_moe_gate_up_silu",
+        # Explicit case variants handled without (?i)
+        "void FusedMoEKernel<__nv_bfloat16>()",
+        "void TopKRouterKernel<float>()",
+        "void SwiGLUKernel<__nv_bfloat16>()",
+        "void SiLUKernel<__nv_bfloat16>()",
+        "void RMSNormKernel<__nv_bfloat16>()",
+        "void gated_mlp_kernel<__nv_bfloat16>()",
+        "void unpermute_tokens_kernel<__nv_bfloat16>()",
+    ]
+    for name in should_match:
+        assert rx.search(name), f"DEFAULT_REGEX should match: {name}"
+
+    should_not_match = [
+        "at::native::vectorized_elementwise_kernel<4, FillFunctor<float>>",
+        "at::native::elementwise_kernel",
+        "void cub::DeviceRadixSortDownsweepKernel<...>",
+        "void cudaMemcpyAsync_stub()",
+    ]
+    for name in should_not_match:
+        assert not rx.search(name), f"DEFAULT_REGEX should not match noisy kernel: {name}"
+
+    # Categorization covers MoE/router, fused activations and norms without breaking existing families.
+    expected_categories = [
+        ("void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_256x128_32x3_nn_align8>(Params)", "gemm"),
+        ("ggml_cuda_op_mul_mat_q", "gemm"),
+        ("vllm::moe::topkGatingSoftmaxKernelLauncher", "moe"),
+        ("vllm::moe::moe_align_block_size_kernel<int>", "moe"),
+        ("fused_moe_kernel", "moe"),
+        ("trtllm::kernels::moeCombineKernel", "moe"),
+        ("oracle_moe_router_mma", "moe"),
+        ("oracle_moe_gate_up_silu", "moe"),
+        ("void unpermute_tokens_kernel<__nv_bfloat16>()", "moe"),
+        ("vllm::act_and_mul_kernel<c10::BFloat16, vllm::silu_kernel>", "activation"),
+        ("void gated_mlp_swiglu_kernel<__nv_bfloat16>()", "activation"),
+        ("void vllm::fused_add_rms_norm_kernel<__nv_bfloat16>(...)", "norm"),
+        ("void fused_add_rms_kernel<__nv_bfloat16>()", "norm"),
+        ("void topk_sampling_kernel<float>()", "sampling"),
+    ]
+    for name, expected in expected_categories:
+        assert ncu.category(name) == expected, name
+        assert kernels.category(name) == expected, name
+    assert ncu.CACHE_VERSION >= 6
+
+
 # ---------------------------------------------------------------------------
 # Nsight Compute stalls / absolute cycles / diff & NVML mem-clock / pstate alerts
 # ---------------------------------------------------------------------------

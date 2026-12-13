@@ -22,8 +22,33 @@ from .kernels import CATEGORIES, category
 
 SECTIONS = ["SpeedOfLight", "ComputeWorkloadAnalysis", "MemoryWorkloadAnalysis", "Occupancy", "LaunchStats"]
 STALL_SECTIONS = ["WarpStateStats", "SchedulerStats", "InstructionStats"]
-# Default selection: the kernels that dominate LLM inference.
-DEFAULT_REGEX = "|".join(p for c, p in CATEGORIES if c in ("gemm", "attention"))
+# Default selection: kernels that dominate LLM and MoE inference.
+# Built from plain ECMAScript alternations for `ncu --kernel-name-base demangled --kernel-name regex:...`
+# (ncu uses case-sensitive std::regex and rejects PCRE extensions such as (?i) or lookbehind).
+_DEFAULT_REGEX_GROUPS: dict[str, tuple[str, ...]] = {
+    "attention_gemm": tuple(p for c, p in CATEGORIES if c in ("attention", "gemm")),
+    "moe": (
+        "moe", "MoE",
+        "topk", "top_k", "TopK",
+        "router", "routing", "gating", "Gating",
+        "moe_align", "align_block_size",
+        "moe_sum", "moe_combine",
+        "unpermute", "permute",
+        "expert", "Expert",
+    ),
+    "activation": (
+        "silu", "SiLU",
+        "swiglu", "SwiGLU",
+        "geglu", "GeGLU",
+        "act_and_mul",
+        "gated_mlp",
+    ),
+    "norm": (
+        "rms_?norm", "RMSNorm",
+        "fused_add_rms",
+    ),
+}
+DEFAULT_REGEX = "|".join(p for group in _DEFAULT_REGEX_GROUPS.values() for p in group)
 
 # Column -> metric names (first present wins). Patterns allow for chip differences.
 COLUMNS: dict[str, list[str]] = {
@@ -381,7 +406,7 @@ def summarize(launches: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(out, key=lambda r: -r["time_us"])
 
 
-CACHE_VERSION = 5  # bump when the summary gains fields: older caches are rebuilt from the report
+CACHE_VERSION = 6  # bump when the summary gains fields or categories change: older caches are rebuilt
 
 
 def load_report(rep: Path) -> dict[str, Any]:

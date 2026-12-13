@@ -16,17 +16,19 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-# Order matters: the first match wins (e.g. "fmha_cutlass" is attention, not GEMM).
+# Order matters: the first match wins (e.g. "fmha_cutlass" is attention, not GEMM;
+# MoE routing/gating kernels such as topkGatingSoftmax are MoE, not attention/sampling).
 CATEGORIES: list[tuple[str, str]] = [
     ("communication", r"nccl|all_?reduce|all_?gather|reduce_?scatter|cross_device|custom_?ar|one_?shot|two_?shot"),
+    ("moe", r"moe|router|routing|gating|align_block_size|unpermute|expert"),
     ("attention", r"flash|fmha|attn|attention|paged|batch_?decode|batch_?prefill|xformers|soft_?max|mla_|"
                   r"reshape_and_cache|kv_?cache"),
     ("gemm", r"gemm|gemv|cutlass|cublas|xmma|wgmma|hmma|imma|matmul|mul_mat|mmq|mmvq|mmf|marlin|machete|"
              r"split_?k|nvjet|cijk|dot_?product|dequantize_mul"),
     ("quantization", r"quant"),
-    ("norm", r"norm"),
+    ("norm", r"rms_?norm|fused_add_rms|norm"),
     ("rope", r"rope|rotary"),
-    ("activation", r"silu|gelu|swiglu|act_and_mul|relu|glu|sigmoid"),
+    ("activation", r"silu|gelu|swiglu|geglu|act_and_mul|gated_mlp|relu|glu|sigmoid"),
     ("sampling", r"sampl|top_?k|top_?p|argmax|arg_?sort|multinomial|logit|penalt|radix_sort"),
     ("memory", r"memcpy|memset|copy|cpy|concat|get_rows|gather|scatter|index|embedding|transpose|permute|"
                r"contiguous|fill|cat_"),
