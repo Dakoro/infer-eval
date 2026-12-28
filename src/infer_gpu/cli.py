@@ -1,4 +1,4 @@
-"""Command line: infer-gpu info | doctor | record | analyze | report | kernels | predict | calibrate | cta-map."""
+"""Command line: infer-gpu info | doctor | record | analyze | report | kernels | ncu | sass | predict | calibrate | cta-map."""
 
 from __future__ import annotations
 
@@ -188,6 +188,26 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--top", type=int, default=None, help="show only top N kernels in table output")
     p.add_argument("--plot", help="write a per-node timeline PNG here (requires matplotlib)")
     p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("sass", help="static CPU-only SASS auditor for CUDA binaries, .cubin, and .ptx")
+    ssub = p.add_subparsers(dest="sass_cmd", required=True)
+    q = ssub.add_parser("show", help="audit SASS lowering, spills, occupancy tiers, and control codes")
+    q.add_argument("artifact", help="path to CUDA binary, fatbin, .cubin, or .ptx")
+    q.add_argument("--arch", default=None, help="target SM architecture (e.g. sm_89, sm_121a)")
+    q.add_argument("--kernels", default=None, help="regex filter on raw or demangled kernel name")
+    q.add_argument("--threads", type=int, default=None, help="threads per block for occupancy tier calculation")
+    q.add_argument("--fail-on-spill", action="store_true",
+                   help="exit with code 2 if any audited kernel has local-memory spill")
+    q.add_argument("--json", action="store_true", help="emit structured JSON on stdout")
+    q.add_argument("-o", "--out", default=None, help="also write structured JSON report to this file")
+
+    q = ssub.add_parser("diff", help="compare two SASS reports (.json) or CUDA artifacts (.ptx/.cubin/binary)")
+    q.add_argument("ref", help="reference SASS JSON report or CUDA artifact")
+    q.add_argument("cand", help="candidate SASS JSON report or CUDA artifact")
+    q.add_argument("--arch", default=None, help="target SM architecture (e.g. sm_89, sm_121a)")
+    q.add_argument("--kernels", default=None, help="regex filter on raw or demangled kernel name")
+    q.add_argument("--threads", type=int, default=None, help="threads per block for occupancy tier calculation")
+    q.add_argument("--json", action="store_true", help="emit structured JSON on stdout")
 
     a = ap.parse_args(argv)
 
@@ -571,6 +591,68 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(cta_map.format_cta_map(rep, top=a.top))
         return 0
+
+    if a.cmd == "sass":
+        from . import sass
+        if a.sass_cmd == "show":
+            try:
+                rep = sass.analyze_artifact(
+                    Path(a.artifact),
+                    arch=a.arch,
+                    kernels_regex=a.kernels,
+                    threads_per_block=a.threads,
+                )
+            except sass.ToolNotFoundError as exc:
+                print(f"infer-gpu: {exc}", file=sys.stderr)
+                return 3
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"infer-gpu: {exc}", file=sys.stderr)
+                return 2
+            except RuntimeError as exc:
+                print(f"infer-gpu: {exc}", file=sys.stderr)
+                return 1
+
+            payload_json = json.dumps(rep.to_dict(), indent=2)
+            if a.out:
+                out_path = Path(a.out).expanduser()
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(payload_json + "\n", encoding="utf-8")
+            if a.json:
+                print(payload_json)
+            else:
+                print(sass.format_report(rep))
+            return 2 if (a.fail_on_spill and rep.has_spill) else 0
+
+        if a.sass_cmd == "diff":
+            try:
+                ref_rep = sass.load_or_analyze(
+                    Path(a.ref),
+                    arch=a.arch,
+                    kernels_regex=a.kernels,
+                    threads_per_block=a.threads,
+                )
+                cand_rep = sass.load_or_analyze(
+                    Path(a.cand),
+                    arch=a.arch,
+                    kernels_regex=a.kernels,
+                    threads_per_block=a.threads,
+                )
+            except sass.ToolNotFoundError as exc:
+                print(f"infer-gpu: {exc}", file=sys.stderr)
+                return 3
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"infer-gpu: {exc}", file=sys.stderr)
+                return 2
+            except RuntimeError as exc:
+                print(f"infer-gpu: {exc}", file=sys.stderr)
+                return 1
+
+            diff = sass.diff_reports(ref_rep, cand_rep)
+            if a.json:
+                print(json.dumps(diff.to_dict(), indent=2))
+            else:
+                print(sass.format_diff(diff))
+            return 0
     return 2
 
 

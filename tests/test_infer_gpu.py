@@ -1789,3 +1789,497 @@ def test_cta_map_anti_vacuous_and_cli(tmp_path, capsys):
     assert gpu_main(["cta-map", str(valid_file), "--top", "2"]) == 0
     txt = capsys.readouterr().out
     assert "CTA-MAP BOTTLENECK:" in txt and "q_proj" in txt
+
+
+# ---------------------------------------------------------------------------
+# Static CPU-only SASS auditor (infer-gpu sass show / diff)
+# ---------------------------------------------------------------------------
+
+def _sass_hi_word(
+    stall: int,
+    *,
+    yield_flag: bool = False,
+    wr: int = 7,
+    rd: int = 7,
+    wait_mask: int = 0,
+) -> str:
+    val = (
+        ((wait_mask & 0x3F) << 52)
+        | ((rd & 0x7) << 49)
+        | ((wr & 0x7) << 46)
+        | ((0 if yield_flag else 1) << 45)
+        | ((stall & 0xF) << 41)
+    )
+    return f"0x{val:016x}"
+
+
+def _build_realistic_mojo_sass(
+    symbol: str,
+    *,
+    arch: str = "sm_121a",
+    ltc128b: bool = False,
+    mov_rr_count: int = 10,
+    yield_in_loop: bool = False,
+    offset_shift: int = 0,
+    include_hi_words: bool = True,
+) -> str:
+    """Build a realistic cuobjdump --dump-sass excerpt inspired by mojo_bm64 sm_121a."""
+    ltc = ".LTC128B" if ltc128b else ""
+    lines = [
+        f"\tcode for {arch}",
+        f"\t.target\t{arch}",
+        "",
+        f"\t\tFunction : {symbol}",
+        '\t.headerflags\t@"EF_CUDA_SM121"',
+    ]
+
+    # Prologue (outside hot loop)
+    insns: list[tuple[str, str]] = [
+        ("LDC R1, c[0x0][0x37c] ;", _sass_hi_word(1, yield_flag=False)),
+        ("LDCU.64 UR20, c[0x0][0x358] ;", _sass_hi_word(7, yield_flag=False, wr=1)),
+        ("MOV R0, UR6 ;", _sass_hi_word(2, yield_flag=False)),
+        ("MOV R3, RZ ;", _sass_hi_word(1, yield_flag=False)),
+        ("MOV R4, 0x10 ;", _sass_hi_word(1, yield_flag=False)),
+        ("UMOV UR12, 0x400 ;", _sass_hi_word(1, yield_flag=False)),
+    ]
+    loop_start_idx = len(insns)
+
+    # Hot loop body: LDGSTS + address arithmetic + MOV R,R + HMMA + backward BRA.U
+    insns.extend([
+        (
+            f"@!P2 LDGSTS.E{ltc}.128 [R9], desc[UR20][R60.64] ;",
+            _sass_hi_word(4, yield_flag=False, rd=1),
+        ),
+        (
+            f"LDGSTS.E.BYPASS{ltc}.128 [R11], desc[UR20][R62.64] ;",
+            _sass_hi_word(4, yield_flag=False, rd=2),
+        ),
+        ("IMAD.WIDE.U32 R4, R9.reuse, 0x4, R4 ;", _sass_hi_word(2, yield_flag=yield_in_loop)),
+        ("UIADD3 UR6, UPT, UPT, UR6, 0x20, URZ ;", _sass_hi_word(1, yield_flag=False)),
+        ("LEA R8, R2.reuse, UR8, 0x2 ;", _sass_hi_word(2, yield_flag=yield_in_loop)),
+    ])
+    for i in range(mov_rr_count):
+        insns.append(
+            (f"MOV R{20 + i}, R{40 + i} ;", _sass_hi_word(1, yield_flag=False))
+        )
+    insns.extend([
+        (
+            "HMMA.16816.F32.BF16 R28, R16.reuse, R8, R28 ;",
+            _sass_hi_word(11, yield_flag=yield_in_loop, wr=2, wait_mask=0b000010),
+        ),
+        (
+            "HMMA.16816.F32.BF16 R8, R16, R10, R12 ;",
+            _sass_hi_word(8, yield_flag=True, wait_mask=0b000101),
+        ),
+        ("ISETP.LT.AND P0, PT, R5, R2, PT ;", _sass_hi_word(13, yield_flag=True)),
+    ])
+    loop_start_off = offset_shift + loop_start_idx * 0x10
+    insns.append(
+        (f"BRA.U UP2, 0x{loop_start_off:x} ;", _sass_hi_word(6, yield_flag=False))
+    )
+    # Epilogue + padding self-branch (target == offset, must NOT be treated as a hot loop)
+    insns.append(("EXIT ;", _sass_hi_word(5, yield_flag=False)))
+    self_bra_off = offset_shift + len(insns) * 0x10
+    insns.append((f"BRA 0x{self_bra_off:x};", _sass_hi_word(0, yield_flag=True)))
+
+    for idx, (asm, hi) in enumerate(insns):
+        off = offset_shift + idx * 0x10
+        lines.append(f"        /*{off:04x}*/                   {asm:<52} /* 0x0000000000000000 */")
+        if include_hi_words:
+            lines.append(f"                                                                                      /* {hi} */")
+    return "\n".join(lines) + "\n"
+
+
+def test_sass_parser_23bit_ctrl_codes_hot_loops_and_sha_invariance():
+    from infer_gpu import sass
+
+    # 1. Exact 23-bit control code decoding (verified against sm_121a encoding layout)
+    c1 = sass.decode_control_code(0x000FE20000000800)
+    assert c1.stall == 1 and c1.yield_flag is False and c1.wr_barrier is None and c1.rd_barrier is None and c1.wait_mask == 0
+    c2 = sass.decode_control_code(0x002EA2000C1E1900)
+    assert c2.stall == 1 and c2.yield_flag is False and c2.wr_barrier == 2 and c2.rd_barrier is None and c2.wait_mask == 0b000010 and c2.wait_bits == 1
+    c3 = sass.decode_control_code(0x004FDA0003F06270)
+    assert c3.stall == 13 and c3.yield_flag is True and c3.wr_barrier is None and c3.rd_barrier is None and c3.wait_mask == 0b000100 and c3.wait_bits == 1
+
+    # 2. Realistic mojo_bm64 sm_121a base (high MOV R,R, no LTC128B) vs cutlass (LTC128B, low MOV R,R)
+    base_dump = _build_realistic_mojo_sass(
+        "mojo_bm64_kernel", ltc128b=False, mov_rr_count=10, yield_in_loop=False
+    )
+    rep_base = sass.analyze_sass_text(
+        base_dump,
+        artifact="mojo_base.cubin",
+        resources_by_fn={"mojo_bm64_kernel": {"regs": 68, "smem_bytes": 25088, "stack_bytes": 0}},
+        threads_per_block=128,
+    )
+    assert rep_base.arch == "sm_121a"
+    assert len(rep_base.kernels) == 1
+    kb = rep_base.kernels[0]
+
+    assert kb.raw_symbol == "mojo_bm64_kernel"
+    assert kb.display_name == "mojo_bm64_kernel"
+    assert kb.cutlass_name_bias is False
+    assert kb.has_spill is False
+    assert kb.hot_loop_count == 1
+    # 5 + 10 MOV + 3 + BRA = 19 insns in hot loop (self-branch at end excluded)
+    assert kb.hot_loop_insns == 19
+    assert kb.mov_rr_total == 10 and kb.mov_rr_hot == 10  # excludes MOV R,UR / MOV R,RZ / MOV R,imm / UMOV
+    assert kb.compute_insns_hot == 2
+    assert kb.addr_insns_hot == 3  # IMAD + UIADD3 + LEA
+    assert kb.uniform_insns_total == 3  # LDCU + UMOV + UIADD3
+    assert kb.ldgsts_total == 2 and kb.ldgsts_ltc128b == 0
+    assert kb.reuse_operands == 3
+    assert kb.control_codes_available is True
+    assert kb.wr_barriers_hot == 1
+    assert kb.rd_barriers_hot == 2
+    assert kb.wait_insns_hot == 2
+    assert kb.yield_hot == 2 and kb.no_yield_hot == 17
+    assert kb.avg_stall_hot is not None and kb.avg_stall_hot > 0
+
+    codes = {f.code for f in kb.findings}
+    assert "mov_rr_hot" in codes
+    assert "ldgsts_no_ltc128b" in codes
+    assert "near_reg_tier" not in codes  # 25088B SMEM caps at 3 blk/SM -> no false positive
+    assert kb.occupancy is not None
+    assert kb.occupancy.blk_per_sm == 3 and kb.occupancy.blk_per_sm_smem == 3
+    assert kb.occupancy.limited_by == "smem" and kb.occupancy.regs_to_next_tier is None
+    assert "spill" not in codes and "cutlass_bias" not in codes
+
+    # 3. SHA-256 invariance to symbol name, instruction offsets, and hex encodings
+    dump_renamed_no_hi = _build_realistic_mojo_sass(
+        "other_symbol_name", ltc128b=False, mov_rr_count=10, yield_in_loop=False, include_hi_words=False
+    )
+    rep_no_hi = sass.analyze_sass_text(dump_renamed_no_hi, artifact="renamed.cubin")
+    k_no_hi = rep_no_hi.kernels[0]
+    assert k_no_hi.control_codes_available is False
+    assert k_no_hi.avg_stall_total is None and k_no_hi.avg_stall_hot is None
+    assert k_no_hi.sass_sha256 == kb.sass_sha256
+
+
+def test_sass_spill_detection_and_fail_on_spill_cli(tmp_path, monkeypatch, capsys):
+    from infer_gpu import sass
+    from infer_gpu.cli import main as gpu_main
+
+    # Case A: 0 bytes spill_stores/loads, but 16 bytes stack frame -> has_spill=True + ERROR finding
+    sass_clean_ops = (
+        "\tcode for sm_89\n\t.target\tsm_89\n\t\tFunction : stack_only_kernel\n"
+        "        /*0000*/                   EXIT ; /* 0x0000000000000000 */\n"
+    )
+    rep_stack = sass.analyze_sass_text(
+        sass_clean_ops,
+        resources_by_fn={"stack_only_kernel": {"regs": 32, "stack_bytes": 16, "spill_stores": 0, "spill_loads": 0}},
+    )
+    ks = rep_stack.kernels[0]
+    assert ks.has_spill is True
+    assert any(f.severity == "ERROR" and f.code == "spill" and "stack=16B" in f.message for f in ks.findings)
+
+    # Case B: 0 stack, 0 reported spill, but LDL.64 / STL present in SASS -> has_spill=True
+    sass_ldl_stl = (
+        "\tcode for sm_89\n\t.target\tsm_89\n\t\tFunction : ldl_stl_kernel\n"
+        "        /*0000*/                   STL.64 [R1+0x8], R4 ; /* 0x0000000000000000 */\n"
+        "        /*0010*/                   LDL.64 R4, [R1+0x8] ; /* 0x0000000000000000 */\n"
+        "        /*0020*/                   EXIT ; /* 0x0000000000000000 */\n"
+    )
+    rep_ldl = sass.analyze_sass_text(
+        sass_ldl_stl,
+        resources_by_fn={"ldl_stl_kernel": {"regs": 40, "stack_bytes": 0, "spill_stores": 0, "spill_loads": 0}},
+    )
+    kl = rep_ldl.kernels[0]
+    assert kl.ldl_count == 1 and kl.stl_count == 1 and kl.has_spill is True
+    assert any(f.severity == "ERROR" and f.code == "spill" and "LDL=1/STL=1" in f.message for f in kl.findings)
+
+    # CLI --fail-on-spill must return exit code 2 while still printing report/JSON
+    fake_bin = tmp_path / "dummy.cubin"
+    fake_bin.write_bytes(b"ELF")
+    monkeypatch.setattr(sass, "analyze_artifact", lambda *a, **kw: rep_stack)
+
+    rc = gpu_main(["sass", "show", str(fake_bin), "--fail-on-spill", "--json"])
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["has_spill"] is True
+    assert payload["kernels"][0]["has_spill"] is True
+
+
+def test_sass_occupancy_tiers_and_null_without_threads():
+    from infer_gpu import sass
+
+    # 1. SMEM-capped case (oracle_gemm_q4, sm_89): regs=76, smem=15616, threads=128
+    #    eff_smem = 16640 B -> 6 blk/SM; regs=76 -> 6 blk/SM; dropping to 72 regs cannot exceed 6 blk/SM.
+    occ_q4 = sass.compute_occupancy(76, 128, "sm_89", smem_bytes=15616)
+    assert occ_q4 is not None
+    assert occ_q4.blk_per_sm == 6
+    assert occ_q4.blk_per_sm_regs == 6
+    assert occ_q4.blk_per_sm_smem == 6
+    assert "smem" in occ_q4.limited_by
+    assert occ_q4.theoretical_occ_pct == pytest.approx(50.0)
+    assert occ_q4.next_tier_regs is None
+    assert occ_q4.regs_to_next_tier is None
+
+    rep_q4 = sass.analyze_sass_text(
+        "\tcode for sm_89\n\t\tFunction : oracle_gemm_q4\n        /*0000*/ EXIT ;\n",
+        resources_by_fn={"oracle_gemm_q4": {"regs": 76, "smem_bytes": 15616, "stack_bytes": 0}},
+        threads_per_block=128,
+    )
+    assert all(f.code != "near_reg_tier" for f in rep_q4.kernels[0].findings)
+    assert "6b/50%(smem)" in sass.format_report(rep_q4)
+
+    # 2. SMEM-capped case (mojo_bm64, sm_121a): regs=68, smem=25088, threads=256
+    #    eff_smem = 26112 B -> 3 blk/SM; no near_reg_tier finding.
+    occ_bm64 = sass.compute_occupancy(68, 256, "sm_121a", smem_bytes=25088)
+    assert occ_bm64 is not None
+    assert occ_bm64.blk_per_sm == 3
+    assert occ_bm64.blk_per_sm_smem == 3
+    assert "smem" in occ_bm64.limited_by
+    assert occ_bm64.theoretical_occ_pct == pytest.approx(50.0)
+    assert occ_bm64.next_tier_regs is None
+    assert occ_bm64.regs_to_next_tier is None
+
+    rep_bm64 = sass.analyze_sass_text(
+        "\tcode for sm_121a\n\t\tFunction : mojo_bm64\n        /*0000*/ EXIT ;\n",
+        resources_by_fn={"mojo_bm64": {"regs": 68, "smem_bytes": 25088, "stack_bytes": 0}},
+        threads_per_block=256,
+    )
+    assert all(f.code != "near_reg_tier" for f in rep_bm64.kernels[0].findings)
+
+    # 3. Truly register-limited case (mojo_bm16, sm_121a): regs=52, smem=4224, threads=128
+    #    eff_smem = 5248 B -> 19 blk/SM; regs=52 -> 9 blk/SM (75.0%), next tier 48 (-4 -> 10 blk/SM, 83.3%).
+    occ_bm16 = sass.compute_occupancy(52, 128, "sm_121a", smem_bytes=4224)
+    assert occ_bm16 is not None
+    assert occ_bm16.blk_per_sm == 9
+    assert occ_bm16.blk_per_sm_regs == 9
+    assert occ_bm16.blk_per_sm_smem == 19
+    assert occ_bm16.limited_by == "regs"
+    assert occ_bm16.theoretical_occ_pct == pytest.approx(75.0)
+    assert occ_bm16.next_tier_regs == 48
+    assert occ_bm16.regs_to_next_tier == 4
+    assert occ_bm16.next_tier_blk_per_sm == 10
+    assert occ_bm16.next_tier_occ_pct == pytest.approx(83.3)
+
+    rep_bm16 = sass.analyze_sass_text(
+        "\tcode for sm_121a\n\t\tFunction : mojo_bm16\n        /*0000*/ EXIT ;\n",
+        resources_by_fn={"mojo_bm16": {"regs": 52, "smem_bytes": 4224, "stack_bytes": 0}},
+        threads_per_block=128,
+    )
+    near_findings = [f for f in rep_bm16.kernels[0].findings if f.code == "near_reg_tier"]
+    assert len(near_findings) == 1
+    assert "9 -> 10 blk/SM" in near_findings[0].message
+    assert "75.0% -> 83.3%" in near_findings[0].message
+    assert "9b/75%(-4)" in sass.format_report(rep_bm16)
+
+    # sm_121 normalizes identically to sm_121a (with default smem_bytes=0)
+    assert sass.compute_occupancy(52, 128, "sm_121") == sass.compute_occupancy(52, 128, "sm_121a")
+
+    # sm_80 (64 max warps, 32 max blocks): 48 regs, 128 threads -> 40 warps -> 10 blk/SM (62.5%)
+    occ_80 = sass.compute_occupancy(48, 128, "sm_80")
+    assert occ_80 is not None and occ_80.blk_per_sm == 10 and occ_80.max_warps_per_sm == 64
+
+    # Without threads_per_block -> returns None (never invents an occupancy number)
+    assert sass.compute_occupancy(52, None, "sm_121") is None
+
+
+def test_sass_cutlass_case_sensitive_guardrail():
+    from infer_gpu import sass
+
+    sass_body = "        /*0000*/                   EXIT ; /* 0x0000000000000000 */\n"
+    cases = [
+        ("cutlass_foo", True),
+        ("_ZN7cutlass3barEv", True),
+        ("CUTLASS_foo", False),
+        ("cut_lass", False),
+        ("Cutlass_gemm", False),
+    ]
+    for sym, expected in cases:
+        dump = f"\tcode for sm_121a\n\t\tFunction : {sym}\n{sass_body}"
+        rep = sass.analyze_sass_text(dump)
+        k = rep.kernels[0]
+        assert k.cutlass_name_bias is expected, sym
+        has_finding = any(f.code == "cutlass_bias" and f.severity == "WARNING" for f in k.findings)
+        assert has_finding is expected, sym
+
+
+def test_sass_anti_vacuous_pass_and_missing_tools(tmp_path, monkeypatch, capsys):
+    from infer_gpu import sass
+    from infer_gpu.cli import main as gpu_main
+
+    dump = _build_realistic_mojo_sass("real_kernel")
+    with pytest.raises(ValueError, match="No kernel matched"):
+        sass.analyze_sass_text(dump, kernels_regex="inexistant")
+
+    # Multi-arch fatbin without --arch must error explicitly listing architectures
+    multi_arch = (
+        "arch = sm_80\n\t\tFunction : k1\n        /*0000*/ EXIT ;\n"
+        "arch = sm_89\n\t\tFunction : k1\n        /*0000*/ EXIT ;\n"
+    )
+    with pytest.raises(ValueError, match="sm_80.*sm_89"):
+        sass.analyze_sass_text(multi_arch)
+
+    # CLI returns non-zero (2) on unmatched --kernels
+    fake_bin = tmp_path / "k.cubin"
+    fake_bin.write_bytes(b"ELF")
+
+    orig_analyze = sass.analyze_artifact
+
+    def _raise_no_match(*a, **kw):
+        return sass.analyze_sass_text(dump, kernels_regex=kw.get("kernels_regex"))
+
+    monkeypatch.setattr(sass, "analyze_artifact", _raise_no_match)
+    rc = gpu_main(["sass", "show", str(fake_bin), "--kernels", "inexistant"])
+    assert rc == 2
+    assert "No kernel matched" in capsys.readouterr().err
+
+    # Missing cuobjdump/ptxas in PATH -> exit code 3 with clear error
+    monkeypatch.setattr(sass, "analyze_artifact", orig_analyze)
+    monkeypatch.setattr(sass.shutil, "which", lambda _name: None)
+    rc_missing = gpu_main(["sass", "show", str(fake_bin)])
+    assert rc_missing == 3
+    assert "cuobjdump not found" in capsys.readouterr().err
+
+
+def test_sass_diff_json_and_renamed_1v1_cli(tmp_path, monkeypatch, capsys):
+    from infer_gpu import sass
+    from infer_gpu.cli import main as gpu_main
+
+    ref_dump = _build_realistic_mojo_sass(
+        "mojo_bm64_base", ltc128b=False, mov_rr_count=10, yield_in_loop=False
+    )
+    cand_dump = _build_realistic_mojo_sass(
+        "cutlass_mojo_bm64", ltc128b=True, mov_rr_count=2, yield_in_loop=True
+    )
+    ref_rep = sass.analyze_sass_text(
+        ref_dump,
+        artifact="base.ptx",
+        artifact_kind="ptx",
+        resources_by_fn={"mojo_bm64_base": {"regs": 68, "smem_bytes": 25088, "stack_bytes": 0}},
+        threads_per_block=128,
+    )
+    cand_rep = sass.analyze_sass_text(
+        cand_dump,
+        artifact="cutlass.ptx",
+        artifact_kind="ptx",
+        resources_by_fn={"cutlass_mojo_bm64": {"regs": 64, "smem_bytes": 25088, "stack_bytes": 0}},
+        threads_per_block=128,
+    )
+
+    # Export both reports through CLI `sass show --json -o`
+    ref_in = tmp_path / "base.cubin"
+    cand_in = tmp_path / "cutlass.cubin"
+    ref_in.write_bytes(b"A")
+    cand_in.write_bytes(b"B")
+    ref_json = tmp_path / "ref.json"
+    cand_json = tmp_path / "cand.json"
+
+    by_path = {str(ref_in): ref_rep, str(cand_in): cand_rep}
+    monkeypatch.setattr(sass, "analyze_artifact", lambda p, **kw: by_path[str(p)])
+
+    assert gpu_main(["sass", "show", str(ref_in), "--json", "-o", str(ref_json)]) == 0
+    capsys.readouterr()
+    assert gpu_main(["sass", "show", str(cand_in), "--json", "-o", str(cand_json)]) == 0
+    capsys.readouterr()
+    assert ref_json.is_file() and cand_json.is_file()
+
+    # Run `infer-gpu sass diff ref.json cand.json --json`
+    rc_j = gpu_main(["sass", "diff", str(ref_json), str(cand_json), "--json"])
+    assert rc_j == 0
+    diff_data = json.loads(capsys.readouterr().out)
+    assert len(diff_data["kernels"]) == 1
+    row = diff_data["kernels"][0]
+    assert row["status"] == "common"
+    assert row["renamed"] is True
+    assert row["sass_identical"] is False
+    assert row["delta_regs"] == -4
+    assert row["delta_mov_rr_hot"] == -8
+    assert row["delta_ldgsts_ltc128b"] == 2
+    assert row["delta_yield_hot"] > 0
+    resolved_codes = {f["code"] for f in row["findings_resolved"]}
+    added_codes = {f["code"] for f in row["findings_added"]}
+    assert {"mov_rr_hot", "ldgsts_no_ltc128b"} <= resolved_codes
+    assert "cutlass_bias" in added_codes
+
+    # Run text diff and check compact table + findings evolution
+    rc_t = gpu_main(["sass", "diff", str(ref_json), str(cand_json)])
+    assert rc_t == 0
+    txt = capsys.readouterr().out
+    assert "68->64" in txt and "10->2" in txt and "0->2" in txt and "DIFF" in txt and "[renamed]" in txt
+    assert "Findings evolution:" in txt
+
+
+def test_sass_ptx_mocked_pipeline_target_maxntid_and_ptxas_verbose(tmp_path, monkeypatch):
+    from infer_gpu import sass
+
+    ptx_file = tmp_path / "oracle_q4.ptx"
+    ptx_file.write_text(
+        textwrap.dedent("""\
+            .version 8.8
+            .target sm_121a
+            .address_size 64
+
+            .visible .entry _Z14oracle_gemm_q4v(
+                .param .u64 p0
+            )
+            .maxntid 128, 1, 1
+            {
+                ret;
+            }
+        """),
+        encoding="utf-8",
+    )
+
+    fake_ptxas_stderr = textwrap.dedent("""\
+        ptxas info    : 0 bytes gmem
+        ptxas info    : Compiling entry function '_Z14oracle_gemm_q4v' for 'sm_121a'
+        ptxas info    : Function properties for _Z14oracle_gemm_q4v
+            0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+        ptxas info    : Used 52 registers, used 1 barriers, 4224 bytes smem, 432 bytes cmem[0]
+        ptxas info    : Compile time = 12.345 ms
+    """)
+    fake_sass_stdout = _build_realistic_mojo_sass(
+        "_Z14oracle_gemm_q4v", arch="sm_121a", ltc128b=True, mov_rr_count=2
+    )
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    ptxas_script = bindir / "ptxas"
+    ptxas_script.write_text(
+        f"#!{sys.executable}\n"
+        f"import pathlib, sys\n"
+        f"args = sys.argv[1:]\n"
+        f"assert '-arch=sm_121a' in args, args\n"
+        f"out = args[args.index('-o') + 1]\n"
+        f"pathlib.Path(out).write_bytes(b'CUBIN')\n"
+        f"sys.stderr.write({fake_ptxas_stderr!r})\n",
+        encoding="utf-8",
+    )
+    ptxas_script.chmod(ptxas_script.stat().st_mode | stat.S_IEXEC)
+
+    cuobjdump_script = bindir / "cuobjdump"
+    cuobjdump_script.write_text(
+        f"#!{sys.executable}\n"
+        f"import sys\n"
+        f"sys.stdout.write({fake_sass_stdout!r})\n",
+        encoding="utf-8",
+    )
+    cuobjdump_script.chmod(cuobjdump_script.stat().st_mode | stat.S_IEXEC)
+
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+
+    rep = sass.analyze_artifact(ptx_file)
+    assert rep.artifact_kind == "ptx"
+    assert rep.arch == "sm_121a"
+    assert len(rep.kernels) == 1
+    k = rep.kernels[0]
+    assert k.raw_symbol == "_Z14oracle_gemm_q4v"
+    assert k.display_name == "oracle_gemm_q4"
+    assert k.regs == 52
+    assert k.smem_bytes == 4224
+    assert k.cmem_bytes == 432
+    assert k.barriers == 1
+    assert k.stack_bytes == 0 and k.spill_stores == 0 and k.spill_loads == 0
+    assert k.threads_per_block == 128
+    assert k.occupancy is not None
+    assert k.occupancy.blk_per_sm == 9
+    assert k.occupancy.blk_per_sm_regs == 9
+    assert k.occupancy.blk_per_sm_smem == 19
+    assert k.occupancy.limited_by == "regs"
+    assert k.occupancy.next_tier_regs == 48
+    assert k.occupancy.regs_to_next_tier == 4
+    assert any(f.code == "near_reg_tier" for f in k.findings)
+
