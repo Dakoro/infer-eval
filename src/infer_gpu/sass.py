@@ -174,6 +174,7 @@ class OccupancyInfo:
     regs_to_next_tier: int | None = None
     next_tier_blk_per_sm: int | None = None
     next_tier_occ_pct: float | None = None
+    smem_bytes_per_block: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -223,6 +224,10 @@ class KernelSassStats:
     hot_loops: list[HotLoop] = field(default_factory=list)
     mov_rr_total: int = 0
     mov_rr_hot: int = 0
+    mov_rr_hot_breakdown: dict[str, int] = field(
+        default_factory=lambda: {"hmma": 0, "collective_shfl": 0, "other": 0}
+    )
+    mov_rr_hot_cause: str | None = None
     compute_insns_hot: int = 0
     addr_insns_hot: int = 0
     uniform_insns_total: int = 0
@@ -269,6 +274,8 @@ class KernelSassStats:
             "hot_loops": [h.to_dict() for h in self.hot_loops],
             "mov_rr_total": self.mov_rr_total,
             "mov_rr_hot": self.mov_rr_hot,
+            "mov_rr_hot_breakdown": dict(self.mov_rr_hot_breakdown),
+            "mov_rr_hot_cause": self.mov_rr_hot_cause,
             "compute_insns_hot": self.compute_insns_hot,
             "addr_insns_hot": self.addr_insns_hot,
             "uniform_insns_total": self.uniform_insns_total,
@@ -440,11 +447,19 @@ def normalize_arch(arch: str | None) -> str | None:
     return m.group(1) if m else arch.strip().lower()
 
 
+def _cuobjdump_smem_includes_reserved(arch: str | None) -> bool:
+    """cuobjdump reports the extra 1024 B runtime reserve on sm_90+ (ptxas does not)."""
+    norm = normalize_arch(arch)
+    match = re.fullmatch(r"sm_(\d+)", norm or "")
+    return bool(match and int(match.group(1)) >= 90)
+
+
 def compute_occupancy(
     regs: int | None,
     threads_per_block: int | None,
     arch: str | None,
     smem_bytes: int = 0,
+    smem_includes_reserved: bool = False,
 ) -> OccupancyInfo | None:
     """Compute effective occupancy (regs + SMEM + warps + blocks) and next register tier cliff."""
     if regs is None or threads_per_block is None or threads_per_block <= 0 or regs < 0:
@@ -480,10 +495,12 @@ def compute_occupancy(
     blk_per_sm_regs = min(max_blocks_per_sm, blk_per_sm_warps, raw_blk_regs)
 
     if smem_bytes and smem_bytes > 0:
-        eff_smem = ((smem_bytes + 1024 + 127) // 128) * 128
+        reserved = 0 if smem_includes_reserved else 1024
+        eff_smem = ((smem_bytes + reserved + 127) // 128) * 128
         raw_blk_smem = max_smem_per_sm // eff_smem
         blk_per_sm_smem = min(max_blocks_per_sm, raw_blk_smem)
     else:
+        eff_smem = None
         raw_blk_smem = None
         blk_per_sm_smem = max_blocks_per_sm
 
@@ -539,6 +556,7 @@ def compute_occupancy(
         regs_to_next_tier=regs_to_next,
         next_tier_blk_per_sm=next_tier_blk,
         next_tier_occ_pct=next_tier_occ,
+        smem_bytes_per_block=eff_smem,
     )
 
 
@@ -953,6 +971,49 @@ def _normalized_sass_sha256(raw_symbol: str, insns: Sequence[SassInstruction]) -
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
+def _classify_hot_mov_rr(
+    insns: Sequence[SassInstruction], hot_idx: set[int], hot_loops: Sequence[HotLoop]
+) -> tuple[dict[str, int], str]:
+    """Attribute hot MOV R,R copies to nearby collective/shuffle or matrix context."""
+    breakdown = {"hmma": 0, "collective_shfl": 0, "other": 0}
+    ranges = [(int(loop.start_offset, 16), int(loop.end_offset, 16)) for loop in hot_loops]
+
+    def _kind(insn: SassInstruction) -> str | None:
+        op = insn.base_op.upper()
+        if op in {"WARPSYNC", "ENDCOLLECTIVE", "SHFL"} or op.startswith("SHFL"):
+            return "collective_shfl"
+        if op in {"HMMA", "IMMA", "LDSM"} or op.startswith(("QGMMA", "UMMA")):
+            return "hmma"
+        return None
+
+    for idx, insn in enumerate(insns):
+        if idx not in hot_idx or not _is_mov_rr(insn):
+            continue
+        nearby = {_kind(insns[j]) for j in range(max(0, idx - 3), min(len(insns), idx + 4))}
+        nearby.discard(None)
+        if len(nearby) == 1:
+            category = next(iter(nearby))
+        else:
+            loop_range = next((r for r in ranges if r[0] <= insn.offset <= r[1]), None)
+            if loop_range is None:
+                category = "other"
+            else:
+                loop_kinds = {
+                    _kind(candidate)
+                    for candidate in insns
+                    if loop_range[0] <= candidate.offset <= loop_range[1]
+                }
+                loop_kinds.discard(None)
+                category = next(iter(loop_kinds)) if len(loop_kinds) == 1 else "other"
+        breakdown[category] += 1
+
+    total = sum(breakdown.values())
+    if total == 0:
+        return breakdown, "other"
+    dominant, count = max(breakdown.items(), key=lambda item: item[1])
+    return breakdown, dominant if count / total >= 0.60 else "mixed"
+
+
 def _build_findings(k: KernelSassStats) -> list[Finding]:
     findings: list[Finding] = []
 
@@ -987,6 +1048,23 @@ def _build_findings(k: KernelSassStats) -> list[Finding]:
     if k.hot_loop_insns > 0 and k.mov_rr_hot >= 8:
         pct = 100.0 * k.mov_rr_hot / k.hot_loop_insns
         if pct >= 10.0:
+            breakdown = k.mov_rr_hot_breakdown
+            counts = (
+                f"hmma={breakdown.get('hmma', 0)}, "
+                f"collective_shfl={breakdown.get('collective_shfl', 0)}, "
+                f"other={breakdown.get('other', 0)}"
+            )
+            if k.mov_rr_hot_cause == "collective_shfl":
+                diagnosis = (
+                    "register staging around WARPSYNC.COLLECTIVE/SHFL (e.g. unrolled warp "
+                    "reductions or top-k on sm_121; reduce #pragma unroll or revisit the shuffle scheme)."
+                )
+            elif k.mov_rr_hot_cause == "hmma":
+                diagnosis = (
+                    "HMMA accumulator coalescing; simplify accumulator live ranges or static unrolling."
+                )
+            else:
+                diagnosis = f"mixed/generic register-copy context ({counts}); no specific HMMA attribution."
             findings.append(
                 Finding(
                     severity="WARNING",
@@ -994,7 +1072,7 @@ def _build_findings(k: KernelSassStats) -> list[Finding]:
                     message=(
                         f"High register-to-register MOV density in hot loop: "
                         f"{k.mov_rr_hot}/{k.hot_loop_insns} insns ({pct:.1f}%), "
-                        "typical of HMMA accumulator coalescing defects."
+                        f"{diagnosis}"
                     ),
                 )
             )
@@ -1038,6 +1116,7 @@ def analyze_kernel(
     resources: dict[str, int] | None = None,
     arch: str | None = None,
     threads_per_block: int | None = None,
+    smem_includes_reserved: bool = False,
 ) -> KernelSassStats:
     """Compute all 6 metric families and findings for a single parsed kernel."""
     res = resources or {}
@@ -1127,6 +1206,8 @@ def analyze_kernel(
                 if c.wait_mask != 0:
                     wait_insns_hot += 1
 
+    mov_rr_hot_breakdown, mov_rr_hot_cause = _classify_hot_mov_rr(insns, hot_idx, hot_loops)
+
     has_spill = (
         (stack_bytes or 0) > 0
         or (spill_stores or 0) > 0
@@ -1135,7 +1216,13 @@ def analyze_kernel(
         or stl_count > 0
     )
 
-    occ = compute_occupancy(regs, threads_per_block, arch, smem_bytes=smem_bytes or 0)
+    occ = compute_occupancy(
+        regs,
+        threads_per_block,
+        arch,
+        smem_bytes=smem_bytes or 0,
+        smem_includes_reserved=smem_includes_reserved,
+    )
     ctrl_avail = stall_n_total > 0
 
     stats = KernelSassStats(
@@ -1160,6 +1247,8 @@ def analyze_kernel(
         hot_loops=hot_loops,
         mov_rr_total=mov_rr_total,
         mov_rr_hot=mov_rr_hot,
+        mov_rr_hot_breakdown=mov_rr_hot_breakdown,
+        mov_rr_hot_cause=mov_rr_hot_cause,
         compute_insns_hot=compute_insns_hot,
         addr_insns_hot=addr_insns_hot,
         uniform_insns_total=uniform_insns_total,
@@ -1213,6 +1302,7 @@ def analyze_sass_text(
     kernels_regex: str | None = None,
     threads_per_block: int | None = None,
     threads_by_fn: dict[str, int] | None = None,
+    smem_includes_reserved: bool = False,
 ) -> SassReport:
     """Analyze already-dumped `cuobjdump --dump-sass` text into a `SassReport`."""
     archs_seen, functions = parse_sass_dump(sass_text)
@@ -1262,6 +1352,7 @@ def analyze_sass_text(
             resources=res_map.get(raw_sym),
             arch=fn_arch or resolved_arch,
             threads_per_block=k_threads,
+            smem_includes_reserved=smem_includes_reserved,
         )
         kernels.append(k_stats)
 
@@ -1356,6 +1447,9 @@ def analyze_artifact(
         resources_by_fn=res_by_fn,
         kernels_regex=kernels_regex,
         threads_per_block=threads_per_block,
+        smem_includes_reserved=_cuobjdump_smem_includes_reserved(
+            arch or (res_archs[0] if res_archs else None)
+        ),
     )
 
 

@@ -2283,3 +2283,79 @@ def test_sass_ptx_mocked_pipeline_target_maxntid_and_ptxas_verbose(tmp_path, mon
     assert k.occupancy.regs_to_next_tier == 4
     assert any(f.code == "near_reg_tier" for f in k.findings)
 
+
+def test_sass_cuobjdump_smem_reserve_is_not_double_counted(tmp_path, monkeypatch):
+    from infer_gpu import sass
+
+    for arch in ("sm_89", "sm_121"):
+        included = sass.compute_occupancy(
+            32, 256, arch, smem_bytes=25600, smem_includes_reserved=True
+        )
+        ptxas_value = sass.compute_occupancy(32, 256, arch, smem_bytes=25600)
+        assert included is not None and included.blk_per_sm_smem == 4
+        assert included.smem_bytes_per_block == 25600
+        assert ptxas_value is not None and ptxas_value.blk_per_sm_smem == 3
+        assert ptxas_value.smem_bytes_per_block == 26624
+
+    # End-to-end binary path: cuobjdump's sm_121 SHARED:17408 already includes reserve.
+    binary = tmp_path / "mock.cubin"
+    binary.write_bytes(b"mock")
+    resource_dump = (
+        "arch = sm_121\nFunction moe_router_mma_topk:\n"
+        " REG:32 STACK:0 SHARED:17408 LOCAL:0 BAR:0 CONSTANT[0]:0\n"
+    )
+    sass_dump = (
+        "arch = sm_121\nFunction : moe_router_mma_topk\n"
+        " /*0000*/ EXIT ;\n"
+    )
+
+    def fake_run_cmd(argv, **kwargs):
+        from subprocess import CompletedProcess
+
+        return CompletedProcess(argv, 0, resource_dump if "--dump-resource-usage" in argv else sass_dump, "")
+
+    monkeypatch.setattr(sass, "_require_tool", lambda _name: "cuobjdump")
+    monkeypatch.setattr(sass, "_run_cmd", fake_run_cmd)
+    report = sass.analyze_artifact(binary, arch="sm_121", threads_per_block=256)
+    kernel = report.kernels[0]
+    assert kernel.smem_bytes == 17408
+    assert kernel.occupancy is not None
+    assert kernel.occupancy.smem_bytes_per_block == 17408
+    assert kernel.occupancy.blk_per_sm_smem == 5
+    included = sass.compute_occupancy(
+        32, 256, "sm_121", smem_bytes=17408, smem_includes_reserved=True
+    )
+    ptxas_style = sass.compute_occupancy(32, 256, "sm_121", smem_bytes=17408)
+    assert included.smem_bytes_per_block == 17408 and included.blk_per_sm_smem == 5
+    assert ptxas_style.smem_bytes_per_block == 18432 and ptxas_style.blk_per_sm_smem == 5
+
+
+def test_sass_mov_rr_hot_context_attribution():
+    from infer_gpu import sass
+
+    def report_for(body, arch="sm_121"):
+        ops = [*body, *(f"MOV R{i}, R{i + 20} ;" for i in range(10)), "FFMA R1, R2, R3, R4 ;"]
+        lines = [f"arch = {arch}", "Function : context_kernel"]
+        for idx, op in enumerate(ops):
+            lines.append(f" /*{idx * 0x10:04x}*/ {op}")
+        lines.append(f" /*{len(ops) * 0x10:04x}*/ BRA 0x0000 ;")
+        return sass.analyze_sass_text("\n".join(lines) + "\n").kernels[0]
+
+    collective = report_for([
+        "WARPSYNC.COLLECTIVE ;", "SHFL.DOWN R1, R2, 1, 0x1f ;", "ENDCOLLECTIVE ;"
+    ])
+    collective_finding = next(f for f in collective.findings if f.code == "mov_rr_hot")
+    assert collective.mov_rr_hot_cause == "collective_shfl"
+    assert collective.mov_rr_hot_breakdown["collective_shfl"] == 10
+    assert "WARPSYNC.COLLECTIVE/SHFL" in collective_finding.message
+    assert "HMMA accumulator coalescing" not in collective_finding.message
+
+    hmma = report_for(["HMMA.16816.F32.BF16 R1, R2, R3, R4 ;"], "sm_121a")
+    hmma_finding = next(f for f in hmma.findings if f.code == "mov_rr_hot")
+    assert hmma.mov_rr_hot_cause == "hmma"
+    assert "HMMA" in hmma_finding.message
+
+    generic = report_for(["FADD R1, R2, R3 ;"])
+    assert generic.mov_rr_hot_cause == "other"
+    assert generic.mov_rr_hot_breakdown["other"] == 10
+
